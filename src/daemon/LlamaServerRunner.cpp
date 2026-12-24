@@ -164,6 +164,8 @@ void LlamaServerRunner::handleReply(const LoopbackReply &reply)
 {
     if (reply.tooLarge) { fail("chat-output-too-large", "The text chat reply exceeded 1 MiB"); return; }
     if (reply.status == 0) {
+        // It dropped the request, most often because it is crashing: the next chat needs a new one.
+        killProcess();
         fail("chat-failed", "llama-server request failed: " + reply.error + diagnostics());
         return;
     }

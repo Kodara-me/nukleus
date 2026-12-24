@@ -8,6 +8,7 @@
 
 #include <charconv>
 #include <cstdio>
+#include <utility>
 
 namespace nukleus
 {
@@ -165,11 +166,11 @@ bool SdCliRunner::start(const StringList &arguments, const std::optional<Progres
     const bool started = m_process->start({m_executable, arguments},
         [this](std::string_view bytes, bool standardError) { readOutput(bytes, standardError); },
         [this](const ProcessExit &exit) { finish(exit); });
-    // Before the event loop reads any output.
-    if (started && !m_quiet)
-        boost::asio::post(m_context, [this, running = m_process.get()] {
-            if (m_process.get() == running) report(m_parser.starting());
-        });
+    // Once the queue has been told of this job, and before any output: a fast tool's first line may already be waiting.
+    m_startReported = !started || m_quiet;
+    boost::asio::post(m_context, [this, running = m_process.get()] {
+        if (m_process.get() == running) reportStart();
+    });
     return true;
 }
 
@@ -185,9 +186,15 @@ void SdCliRunner::report(const std::optional<Progress> &progress) const
     if (progress) m_events.progress(*progress);
 }
 
+void SdCliRunner::reportStart()
+{
+    if (!std::exchange(m_startReported, true)) report(m_parser.starting());
+}
+
 void SdCliRunner::readOutput(std::string_view bytes, bool standardError)
 {
     if (m_quiet) return;
+    reportStart();
     (standardError ? m_result.standardError : m_result.standardOutput).append(bytes);
     (standardError ? m_errorLines : m_outputLines).append(bytes,
         [this, standardError](const std::string &line) { processLine(line, standardError); },
@@ -215,6 +222,7 @@ void SdCliRunner::processLine(const std::string &line, bool standardError)
 void SdCliRunner::finish(const ProcessExit &exit)
 {
     m_killTimer.stop();
+    reportStart();
     if (const auto rest = m_outputLines.takeRest(); !rest.empty()) processLine(rest, false);
     if (const auto rest = m_errorLines.takeRest(); !rest.empty()) processLine(rest, true);
     m_result.succeeded = exit.succeeded() && !m_memoryFailure;

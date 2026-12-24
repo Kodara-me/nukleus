@@ -63,6 +63,7 @@ public:
 
 private:
     bool start(const StringList &arguments, const std::optional<Progress> &preparing);
+    void reportStart(); // Once per run.
     void readOutput(std::string_view bytes, bool standardError);
     void processLine(const std::string &line, bool standardError);
     void report(const std::optional<Progress> &progress) const;
@@ -78,6 +79,7 @@ private:
     LineReader m_outputLines;
     LineReader m_errorLines;
     bool m_quiet = false;
+    bool m_startReported = false;
     bool m_memoryFailure = false;
     std::chrono::steady_clock::time_point m_started;
 };
