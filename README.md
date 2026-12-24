@@ -149,6 +149,27 @@ The API behind the page:
   image with its MIME type, for download. A job that is not held anymore answers `404`.
   No request lists jobs.
 
+### Runtime tools on Fedora
+
+llama.cpp is packaged, with ROCm for AMD graphics cards. `sd-cli` is built from source, here
+with Vulkan:
+
+```sh
+sudo dnf install llama-cpp glslc glslang spirv-headers-devel vulkan-headers vulkan-loader-devel openssl-devel
+git clone https://github.com/leejet/stable-diffusion.cpp.git
+cd stable-diffusion.cpp
+git checkout 9e7eed7
+git submodule update --init --recursive
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSD_VULKAN=ON -DSD_SERVER_BUILD_FRONTEND=OFF
+cmake --build build --target sd-cli
+sudo install -m 0755 build/bin/sd-cli /usr/local/bin/sd-cli
+sudo systemctl restart nukleus
+```
+
+Commit `9e7eed7` (2026-11-22) is the last version of `sd-cli` that Nukleus supports. The next one
+removed the high-noise options that animations need, and changed the messages that image
+progress is read from.
+
 ### Runtime tools on Arch Linux
 
 The daemon runs `sd-cli` for image jobs and llama.cpp's `llama-server` or
@@ -158,6 +179,9 @@ CachyOS, build both with the Vulkan backend from the AUR:
 ```sh
 paru -S llama.cpp-vulkan-git stable-diffusion.cpp-vulkan-git
 ```
+
+The stable-diffusion.cpp package builds the latest sources: build the commit given
+[above](#runtime-tools-on-fedora) instead until Nukleus supports them.
 
 `ffmpeg` is optional: it makes the ping-pong loops and the MP4 output of
 `image.animate` (`sudo pacman -S ffmpeg`). The service uses the `ffmpeg` on its PATH, or the one
