@@ -44,5 +44,5 @@ int main(int argc, char *argv[])
         std::cout << options.helpText("nukleusctl");
         return cli::InvalidUsage;
     }
-    return cli::run(options, DefaultServicePort, {std::cin, std::cout, std::cerr, standardInputIsInteractive()});
+    return cli::run(options, DefaultPort, {std::cin, std::cout, std::cerr, standardInputIsInteractive()});
 }

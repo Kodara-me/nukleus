@@ -45,6 +45,11 @@ add_executable(nukleus-cli-test unit/Check.h unit/ModelCommandsTest.cpp)
 target_link_libraries(nukleus-cli-test PRIVATE nukleus-cli nukleus-test-support nukleus-warnings)
 add_test(NAME nukleus-cli-test COMMAND nukleus-cli-test)
 
+find_package(PNG 1.6 REQUIRED)
+add_executable(nukleus-web-test unit/Check.h unit/WebServiceTest.cpp)
+target_link_libraries(nukleus-web-test PRIVATE nukleus-web-core nukleus-test-support nukleus-warnings PNG::PNG)
+add_test(NAME nukleus-web-test COMMAND nukleus-web-test)
+
 # Linux ties the tools to the daemon through the kernel; the job object is Windows' own.
 if(WIN32)
     add_executable(nukleus-job-holder fakes/JobHolder.cpp)

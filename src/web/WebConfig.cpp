@@ -1,52 +1,50 @@
 #include "WebConfig.h"
-#include "HostRules.h"
 
-#include <QFile>
-#include <QHostInfo>
+#include "Files.h"
 
-namespace NukleusWeb
+#include <nukleus/protocol/Text.h>
+
+#include <boost/asio/ip/host_name.hpp>
+
+namespace nukleus::web
 {
-bool WebConfig::fromEnvironment(const QProcessEnvironment &environment, WebConfig *config, QString *error)
+std::optional<WebConfig> WebConfig::fromEnvironment(std::string *error)
 {
-    WebConfig result;
-    result.hostName = QHostInfo::localHostName();
+    WebConfig config;
+    boost::system::error_code failure;
+    config.hostName = boost::asio::ip::host_name(failure);
 
-    const QString listen = environment.value(QStringLiteral("NUKLEUS_WEB_LISTEN")).trimmed();
-    if (!listen.isEmpty()) {
-        QHostAddress address;
-        if (!address.setAddress(listen) || address.protocol() != QAbstractSocket::IPv4Protocol
-            || address.isNull() || address == QHostAddress(QHostAddress::AnyIPv4) || address.isMulticast()) {
-            *error = QStringLiteral("NUKLEUS_WEB_LISTEN must be an IPv4 address of this host.");
-            return false;
+    if (const auto listen = text::trimmed(environmentValue("NUKLEUS_WEB_LISTEN")); !listen.empty()) {
+        const auto address = boost::asio::ip::make_address_v4(listen, failure);
+        if (failure || address.is_unspecified() || address.is_multicast()) {
+            *error = "NUKLEUS_WEB_LISTEN must be an IPv4 address of this host.";
+            return std::nullopt;
         }
         if (!isAllowedSource(address)) {
-            *error = QStringLiteral("NUKLEUS_WEB_LISTEN must be a private or link-local address: the service answers no other.");
-            return false;
+            *error = "NUKLEUS_WEB_LISTEN must be a private or link-local address: the service answers no other.";
+            return std::nullopt;
         }
-        result.listenAddress = address;
+        config.lanAddress = address;
     }
 
-    const QString host = environment.value(QStringLiteral("NUKLEUS_WEB_BACKEND_HOST")).trimmed();
-    if (!host.isEmpty()) result.backendHost = host;
+    if (const auto host = text::trimmed(environmentValue("NUKLEUS_WEB_BACKEND_HOST")); !host.empty()) config.backendHost = host;
+    if (isLoopbackHost(config.backendHost)) return config;
 
-    if (!isLoopbackHost(result.backendHost)) {
-        const QString path = environment.value(QStringLiteral("NUKLEUS_WEB_BACKEND_TOKEN_FILE")).trimmed();
-        if (path.isEmpty()) {
-            *error = QStringLiteral("NUKLEUS_WEB_BACKEND_TOKEN_FILE is required for a backend host that is not loopback.");
-            return false;
-        }
-        QFile file(path);
-        if (!file.open(QIODevice::ReadOnly)) {
-            *error = QStringLiteral("Cannot read the backend token file %1: %2").arg(path, file.errorString());
-            return false;
-        }
-        result.backendToken = QString::fromUtf8(file.readAll()).trimmed();
-        if (result.backendToken.isEmpty()) {
-            *error = QStringLiteral("The backend token file %1 is empty.").arg(path);
-            return false;
-        }
+    const auto path = text::trimmed(environmentValue("NUKLEUS_WEB_BACKEND_TOKEN_FILE"));
+    if (path.empty()) {
+        *error = "NUKLEUS_WEB_BACKEND_TOKEN_FILE is required for a backend host that is not loopback.";
+        return std::nullopt;
     }
-    *config = result;
-    return true;
+    const auto token = files::read(files::fromUtf8(path));
+    if (!token) {
+        *error = "Cannot read the backend token file " + path + ".";
+        return std::nullopt;
+    }
+    config.backendToken = text::trimmed(*token);
+    if (config.backendToken.empty()) {
+        *error = "The backend token file " + path + " is empty.";
+        return std::nullopt;
+    }
+    return config;
 }
-}
+} // namespace nukleus::web

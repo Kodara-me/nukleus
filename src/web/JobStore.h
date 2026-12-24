@@ -1,44 +1,42 @@
 #pragma once
-#include <QByteArray>
-#include <QHash>
-#include <QList>
-#include <QString>
 
-namespace NukleusWeb
+#include <deque>
+#include <string>
+#include <string_view>
+
+namespace nukleus::web
 {
 struct WebJob
 {
     enum class State { Queued, Running, Finished, Failed };
 
-    QString id;      // the identifier the browser knows: 128 random bits, hex
-    QString sdkId;   // the SDK's job id, never sent to a browser
+    std::string id;        // The identifier the browser knows: 128 random bits in hexadecimal.
+    std::string backendId; // Nukleus' identifier, never sent to a browser; empty until the job is sent.
     State state = State::Queued;
-    int queuePosition = -1; // -1 until Nukleus reports one
-    int progress = -1;      // percentage while running, -1 when unknown
-    QString error;
-    QByteArray result;
-    QByteArray mimeType;
+    int queuePosition = -1; // -1 until Nukleus reports one.
+    int progress = -1;      // Percentage while running, -1 when unknown.
+    std::string error;
+    std::string result;
+    std::string mimeType;
+
+    bool isOver() const { return state == State::Finished || state == State::Failed; }
 };
 
-// The most recent jobs of the web service, in memory only (R44, R45). An identifier the store no
-// longer holds is a job that is no longer available.
-class JobStore final
+// The most recent jobs, in memory only. A job the store no longer holds is no longer available.
+class JobStore
 {
 public:
-    explicit JobStore(int capacity = 20);
+    explicit JobStore(std::size_t capacity = 20) : m_capacity(capacity) {}
 
-    // Adds a job for an SDK job id and returns it; the oldest job beyond the capacity is dropped.
-    // A job waiting to be sent to Nukleus has no SDK job id yet.
-    WebJob &add(const QString &sdkId = {});
-    // Null for an identifier that is not a well-formed identifier or that the store does not hold.
-    WebJob *find(const QString &id);
-    WebJob *findBySdkId(const QString &sdkId);
-    int count() const { return m_jobs.size(); }
-
-    static bool isWellFormedId(const QString &id);
+    // The oldest job beyond the capacity is dropped.
+    WebJob &add();
+    // Null when the store does not hold the job.
+    WebJob *find(std::string_view id);
+    WebJob *findByBackendId(std::string_view backendId);
+    std::size_t count() const { return m_jobs.size(); }
 
 private:
-    int m_capacity;
-    QList<WebJob> m_jobs; // oldest first
+    std::size_t m_capacity;
+    std::deque<WebJob> m_jobs; // Oldest first.
 };
-}
+} // namespace nukleus::web

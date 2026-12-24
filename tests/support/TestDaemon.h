@@ -102,8 +102,9 @@ public:
     std::vector<std::string> arguments;
     std::map<std::string, std::string> environment;
 
-    // Starts the daemon and waits until it accepts connections. Throws when it does not.
-    void start();
+    // Starts the daemon, on a free port unless one is given, and waits until it accepts connections. Throws when it
+    // does not.
+    void start(std::uint16_t port = 0);
     // Runs it until it ends by itself, and returns its exit code.
     int runToFailure();
     // Asks it to stop, as a service manager does, and returns false when it had to be killed.

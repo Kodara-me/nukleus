@@ -1,134 +1,117 @@
 #include "WebService.h"
-#include "ImageUpload.h"
-#include "Multipart.h"
 
-#include <QFile>
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonObject>
+#include "Log.h"
+#include "ModelList.h"
+#include "StaticFiles.h"
+
+#include <nukleus/protocol/Text.h>
+
 #include <algorithm>
-#include <iterator>
-#include <optional>
+#include <array>
+#include <charconv>
+#include <cmath>
+#include <utility>
 
-namespace NukleusWeb
+namespace nukleus::web
 {
+enum class ActionKind { TextToImage, ImageToImage, Edit, ImageToVideo };
+
+struct Action
+{
+    ActionKind kind;
+    std::string_view id;
+    std::string_view title;
+    std::string_view operation;
+    std::string_view category;
+    std::string_view capability; // The recommended option that says whether a model can run it, true when absent.
+};
+
 namespace
 {
-struct StaticFile
+constexpr auto ModelRefreshTimeout = std::chrono::seconds(5);
+constexpr std::size_t MaximumWaitingJobs = 8;
+constexpr std::size_t MaximumReferenceImages = 7;
+constexpr int DefaultSide = 1024;
+constexpr int DefaultSteps = 28;
+constexpr double DefaultCfgScale = 7;
+constexpr double DefaultStrength = 0.55;
+constexpr std::string_view JobsPath = "/api/jobs/";
+
+// In the order the interface shows them.
+constexpr std::array<Action, 4> Actions{{
+    {ActionKind::TextToImage, "text-to-image", "Text to image", "image.generate", "image-generation", "canGenerate"},
+    {ActionKind::ImageToImage, "image-to-image", "Image to image", "image.generate", "image-generation", "canGenerate"},
+    {ActionKind::Edit, "edit", "Edit", "image.edit", "image-generation", "canEdit"},
+    {ActionKind::ImageToVideo, "image-to-video", "Image to video", "image.animate", "animation", {}},
+}};
+
+// A form field that holds images.
+struct ImageField
 {
-    const char *path;
-    const char *resource;
-    const char *mimeType;
+    std::string_view name;
+    std::string_view role;
+    bool required;
+    std::size_t maximum;
 };
 
-constexpr StaticFile StaticFiles[] = {
-    {"/", ":/ui/index.html", "text/html; charset=utf-8"},
-    {"/index.html", ":/ui/index.html", "text/html; charset=utf-8"},
-    {"/app.css", ":/ui/app.css", "text/css; charset=utf-8"},
-    {"/app.js", ":/ui/app.js", "text/javascript; charset=utf-8"},
-};
+std::vector<ImageField> imageFields(ActionKind kind)
+{
+    switch (kind) {
+    case ActionKind::TextToImage: return {};
+    case ActionKind::ImageToImage: return {{"image", "source image", true, 1}};
+    case ActionKind::Edit: return {{"source", "source image", true, 1}, {"reference", "reference image", false, MaximumReferenceImages}};
+    case ActionKind::ImageToVideo: return {{"startImage", "start image", true, 1}, {"endImage", "end image", false, 1}};
+    }
+    return {};
+}
 
 HttpServerOptions serverOptions(const WebConfig &config)
 {
     HttpServerOptions options;
-    options.lanAddress = config.listenAddress;
+    options.lanAddress = config.lanAddress;
     options.port = config.port;
     options.hostName = config.hostName;
-    options.idleTimeoutMs = config.idleTimeoutMs;
+    options.idleTimeout = config.idleTimeout;
     return options;
 }
 
-constexpr int ModelRefreshTimeoutMs = 5000;
-
-HttpResponse jsonResponse(const QJsonObject &object, int status = 200)
+HttpResponse jsonResponse(const Json &object, int status = 200)
 {
-    HttpResponse response;
-    response.status = status;
-    response.contentType = "application/json";
-    response.body = QJsonDocument(object).toJson(QJsonDocument::Compact);
-    response.headers.emplaceBack("Cache-Control", "no-store");
-    return response;
+    return {status, "application/json", json::dump(object), {{"Cache-Control", "no-store"}}};
 }
 
-HttpResponse errorResponse(int status, const QString &message)
+// A request that cannot be served: the answer is its message.
+struct Refusal
 {
-    return jsonResponse({{QStringLiteral("error"), message}}, status);
-}
-
-HttpResponse notFound()
-{
-    HttpResponse response;
-    response.status = 404;
-    response.body = "Not found.\n";
-    return response;
-}
-
-enum class ActionKind { TextToImage, ImageToImage, Edit, ImageToVideo };
-
-struct ActionDefinition
-{
-    ActionKind kind;
-    const char *id;
-    const char *title;
+    int status;
+    std::string message;
 };
 
-// The order of R1.
-constexpr ActionDefinition Actions[] = {
-    {ActionKind::TextToImage, "text-to-image", "Text to image"},
-    {ActionKind::ImageToImage, "image-to-image", "Image to image"},
-    {ActionKind::Edit, "edit", "Edit"},
-    {ActionKind::ImageToVideo, "image-to-video", "Image to video"},
-};
+HttpResponse refusalResponse(const Refusal &refusal) { return jsonResponse({{"error", refusal.message}}, refusal.status); }
 
-constexpr int MaximumWaitingJobs = 8;     // R35, D24
-constexpr int MaximumReferenceImages = 7; // R6
+Json textOrNull(const std::string &text) { return text.empty() ? Json() : Json(text); }
+Json countOrNull(int count) { return count < 0 ? Json() : Json(count); }
 
-bool recommendedFlag(const Nukleus::ModelInfo &model, const char *name)
+const Json &recommended(const Json &model, std::string_view option)
 {
-    return model.recommendedOptions.value(QLatin1String(name)).toBool(true);
+    return json::member(json::member(model, "recommendedOptions"), option);
 }
 
-// The models an action offers (R1): `canGenerate` for Text to image and Image to image, `canEdit` for
-// Edit, both read from the recommended options and true when absent; Animation models with all their
-// files for Image to video.
-bool offers(ActionKind kind, const Nukleus::ModelInfo &model)
+bool offers(const Action &action, const Json &model)
 {
-    if (kind == ActionKind::ImageToVideo)
-        return model.category == Nukleus::ModelCategory::Animation && model.missingFiles.isEmpty();
-    if (model.category != Nukleus::ModelCategory::ImageGeneration) return false;
-    return recommendedFlag(model, kind == ActionKind::Edit ? "canEdit" : "canGenerate");
+    if (action.capability.empty()) return json::array(json::member(model, "missingFiles")).empty();
+    return json::toBool(recommended(model, action.capability), true);
 }
 
-Nukleus::ModelCategory categoryOf(ActionKind kind)
+Json modelStatus(const Json &model)
 {
-    return kind == ActionKind::ImageToVideo ? Nukleus::ModelCategory::Animation : Nukleus::ModelCategory::ImageGeneration;
+    Json options = Json::object();
+    for (const char *option : {"width", "height", "steps", "cfgScale"})
+        if (const auto &value = recommended(model, option); value.is_number()) options[option] = value;
+    return {{"id", modelId(model)}, {"name", modelLabel(model)}, {"recommendedOptions", options}};
 }
 
-bool supported(const Nukleus::ServiceClient *client, ActionKind kind)
-{
-    switch (kind) {
-    case ActionKind::TextToImage:
-    case ActionKind::ImageToImage: return client->supports(Nukleus::ImageOperation::Generate);
-    case ActionKind::Edit: return client->supports(Nukleus::ImageOperation::Edit);
-    case ActionKind::ImageToVideo: return client->canAnimate();
-    }
-    return false;
-}
-
-QJsonObject modelJson(const Nukleus::ModelInfo &model)
-{
-    QJsonObject options;
-    for (const QString &key : {QStringLiteral("width"), QStringLiteral("height"), QStringLiteral("steps"), QStringLiteral("cfgScale")})
-        if (model.recommendedOptions.value(key).isDouble()) options.insert(key, model.recommendedOptions.value(key));
-    return {{QStringLiteral("id"), model.id}, {QStringLiteral("name"), model.displayLabel()}, {QStringLiteral("recommendedOptions"), options}};
-}
-
-HttpResponse busyResponse()
-{
-    return errorResponse(503, QStringLiteral("The service is busy. Try again in a moment."));
-}
-
-QByteArray extensionFor(const QByteArray &mimeType)
+std::string_view extensionFor(std::string_view mimeType)
 {
     if (mimeType == "image/png") return "png";
     if (mimeType == "image/jpeg") return "jpg";
@@ -138,389 +121,293 @@ QByteArray extensionFor(const QByteArray &mimeType)
     return "bin";
 }
 
-// Reads a numeric field: absent or blank gives `fallback`, a malformed value fails.
-template <typename T>
-bool readNumber(const QHash<QString, QString> &fields, const QString &name, T fallback, T *value)
+// The number in a form field, the fallback when it is absent or blank, nothing when it is not a number.
+template<typename Number>
+std::optional<Number> numberField(const MultipartForm &form, std::string_view name, Number fallback)
 {
-    const QString text = fields.value(name).trimmed();
-    if (text.isEmpty()) { *value = fallback; return true; }
-    bool ok = false;
-    if constexpr (std::is_same_v<T, int>) *value = text.toInt(&ok);
-    else *value = text.toDouble(&ok);
-    return ok;
+    const auto field = text::trimmed(form.field(name));
+    if (field.empty()) return fallback;
+    const std::string_view digits = field.starts_with('+') ? std::string_view(field).substr(1) : std::string_view(field);
+    Number value{};
+    const auto [end, error] = std::from_chars(digits.data(), digits.data() + digits.size(), value);
+    if (error != std::errc() || end != digits.data() + digits.size() || !std::isfinite(double(value))) return std::nullopt;
+    return value;
 }
 
-void addSecurityHeaders(HttpResponse &response)
+// The images of the form, by field. Every one is decoded, so that one that cannot be read refuses the job.
+std::vector<std::vector<PreparedImage>> readImages(const Action &action, const MultipartForm &form, const Json &model)
 {
-    response.headers.emplaceBack("X-Content-Type-Options", "nosniff");
-    response.headers.emplaceBack("Referrer-Policy", "no-referrer");
-    response.headers.emplaceBack("X-Frame-Options", "DENY");
-    response.headers.emplaceBack("Content-Security-Policy",
-        "default-src 'self'; img-src 'self' blob:; media-src 'self' blob:; frame-ancestors 'none'");
-}
+    const auto fields = imageFields(action.kind);
+    std::vector<std::vector<const MultipartFile *>> files(fields.size());
+    std::size_t total = 0;
+    for (const auto &file : form.files) {
+        if (file.fileName.empty() && file.data.empty()) continue; // A file input left empty.
+        const auto field = std::find_if(fields.begin(), fields.end(), [&](const ImageField &candidate) { return candidate.name == file.name; });
+        if (field == fields.end()) throw Refusal{400, "This action takes no image named \"" + file.name + "\"."};
+        files[static_cast<std::size_t>(field - fields.begin())].push_back(&file);
+        total += file.data.size();
+    }
+    const auto labelOf = [](const MultipartFile &file, const ImageField &field) { return file.fileName.empty() ? std::string(field.role) : file.fileName; };
+    for (std::size_t i = 0; i < fields.size(); ++i) {
+        if (files[i].empty() && fields[i].required) throw Refusal{400, "Choose a " + std::string(fields[i].role) + "."};
+        if (files[i].size() > fields[i].maximum) throw Refusal{400, "Too many images for the " + std::string(fields[i].role) + "."};
+    }
+    for (std::size_t i = 0; i < fields.size(); ++i)
+        for (const auto *file : files[i])
+            if (file->data.size() > MaximumImageBytes) throw Refusal{413, "The image \"" + labelOf(*file, fields[i]) + "\" is larger than 32 MiB."};
+    if (total > MaximumJobImageBytes) throw Refusal{413, "The images of one job are limited to 96 MiB in all."};
+
+    // An image to edit holds at most as many pixels as the size the model recommends.
+    const auto budget = action.kind != ActionKind::Edit ? 0
+        : std::int64_t(json::toInt(recommended(model, "width"), DefaultSide)) * json::toInt(recommended(model, "height"), DefaultSide);
+    std::vector<std::vector<PreparedImage>> images(fields.size());
+    for (std::size_t i = 0; i < fields.size(); ++i)
+        for (const auto *file : files[i]) {
+            std::string error;
+            auto image = prepareImage(file->data, labelOf(*file, fields[i]), budget, &error);
+            if (!image) throw Refusal{400, error};
+            images[i].push_back(std::move(*image));
+        }
+    return images;
 }
 
-WebService::WebService(const WebConfig &config, QObject *parent)
-    : QObject(parent)
-    , m_config(config)
-    , m_link(config, this)
-    , m_server(serverOptions(config), [this](const HttpRequest &request, HttpResponder respond) { handle(request, std::move(respond)); }, this)
+Json animationOptions(const MultipartForm &form, bool withEndImage, bool mp4)
 {
-    m_modelTimeout.setSingleShot(true);
-    m_modelTimeout.setInterval(ModelRefreshTimeoutMs);
-    connect(&m_modelTimeout, &QTimer::timeout, this, &WebService::finishModelRefresh);
-    connect(&m_link, &BackendLink::stateChanged, this, &WebService::finishModelRefresh);
-    Nukleus::ServiceClient *client = m_link.client();
-    connect(client, &Nukleus::ServiceClient::modelsChanged, this, &WebService::finishModelRefresh);
-    connect(client, &Nukleus::ServiceClient::jobStateChanged, this,
-            [this](const QString &id, Nukleus::JobState state, int position) { onJobStateChanged(id, state, position); });
-    connect(client, &Nukleus::ServiceClient::generationProgressChanged, this,
-            [this](const QString &id, const Nukleus::GenerationProgress &progress) { onProgress(id, progress); });
-    connect(client, &Nukleus::ServiceClient::imageJobFinished, this,
-            [this](const Nukleus::ImageJobResult &result) { onImageJobFinished(result); });
-    connect(client, &Nukleus::ServiceClient::animationFinished, this,
-            [this](const Nukleus::AnimationResult &result) { onAnimationFinished(result); });
+    const auto prompt = form.field("prompt");
+    if (text::isBlank(prompt)) throw Refusal{400, "Enter a prompt."};
+    const auto seed = numberField(form, "seed", -1);
+    if (!seed) throw Refusal{400, "The seed must be a number."};
+    Json options{{"prompt", prompt}, {"seed", *seed}, {"hasEndImage", withEndImage}};
+    if (const auto negative = form.field("negativePrompt"); !negative.empty()) options["negativePrompt"] = negative;
+    if (mp4) options["parameters"] = {{"container", "mp4"}};
+    return options;
 }
 
-bool WebService::start(QString *error)
+Json imageOptions(const Action &action, const MultipartForm &form, const Json &model, const std::vector<std::vector<PreparedImage>> &images)
+{
+    const bool edit = action.kind == ActionKind::Edit;
+    const auto prompt = form.field("prompt");
+    const auto negative = form.field("negativePrompt");
+    const auto steps = numberField(form, "steps", json::toInt(recommended(model, "steps"), DefaultSteps));
+    const auto cfgScale = numberField(form, "cfgScale", json::toDouble(recommended(model, "cfgScale"), DefaultCfgScale));
+    const auto seed = numberField(form, "seed", -1);
+    // An edit has the size of its source as sent.
+    const auto width = edit ? images[0][0].size.width : numberField(form, "width", json::toInt(recommended(model, "width"), DefaultSide));
+    const auto height = edit ? images[0][0].size.height : numberField(form, "height", json::toInt(recommended(model, "height"), DefaultSide));
+    if (!steps || !cfgScale || !seed || !width || !height) throw Refusal{400, "Width, height, steps, CFG scale and seed must be numbers."};
+    Json options{{"prompt", prompt}, {"width", *width}, {"height", *height}, {"steps", *steps}, {"cfgScale", *cfgScale},
+                 {"seed", *seed}, {"sampler", ""}, {"scheduler", ""}, {"clipSkip", -1}};
+    if (edit) {
+        if (text::isBlank(prompt)) throw Refusal{400, "Enter an instruction for the edit."};
+        options["inputCount"] = images[0].size() + images[1].size();
+        if (!negative.empty()) options["negativePrompt"] = negative;
+        return options;
+    }
+    const bool fromImage = action.kind == ActionKind::ImageToImage;
+    const auto strength = fromImage ? numberField(form, "strength", DefaultStrength) : DefaultStrength;
+    if (!strength || *strength < 0 || *strength > 1) throw Refusal{400, "The source image strength must be a number from 0 to 1."};
+    options["negativePrompt"] = negative;
+    options["hasInput"] = fromImage;
+    options["baseImageStrength"] = *strength;
+    return options;
+}
+} // namespace
+
+WebService::WebService(boost::asio::io_context &context, const WebConfig &config)
+    : m_modelTimeout(context),
+      m_backend(context, config, {
+          [this] { finishModelRefresh(); },
+          [this] { finishModelRefresh(); },
+          [this](const std::string &id, int position) { jobQueued(id, position); },
+          [this](const std::string &id) { jobRunning(id, -1); },
+          [this](const std::string &id, int percentage) { jobRunning(id, std::clamp(percentage, 0, 100)); },
+          [this](Backend::JobResult result) { jobFinished(std::move(result)); }}),
+      m_server(context, serverOptions(config), [this](const HttpRequest &request, const HttpResponder &respond) { handle(request, respond); })
+{
+}
+
+bool WebService::start(std::string *error)
 {
     if (!m_server.listen(error)) return false;
-    QStringList addresses;
-    for (const QHostAddress &address : m_server.listenAddresses()) addresses << address.toString();
-    qInfo().noquote() << QStringLiteral("[Nukleus Web] Listening on %1 port %2.").arg(addresses.join(QStringLiteral(", "))).arg(m_server.port());
-    m_link.start();
+    std::vector<std::string> addresses;
+    for (const auto &address : m_server.listenAddresses()) addresses.push_back(address.to_string());
+    logInfo("[Nukleus Web] Listening on " + text::join(addresses, ", ") + " port " + std::to_string(m_server.port()) + ".");
+    m_backend.start();
     return true;
+}
+
+void WebService::handle(const HttpRequest &request, const HttpResponder &respond)
+{
+    const auto secured = [respond](HttpResponse response) {
+        response.headers.insert(response.headers.end(), {
+            {"X-Content-Type-Options", "nosniff"}, {"Referrer-Policy", "no-referrer"}, {"X-Frame-Options", "DENY"},
+            {"Content-Security-Policy", "default-src 'self'; img-src 'self' blob:; media-src 'self' blob:; frame-ancestors 'none'"}});
+        respond(std::move(response));
+    };
+    if (request.method == "GET" && request.path == "/api/status") withFreshModels([this, secured] { secured(status()); });
+    else secured(answer(request));
+}
+
+HttpResponse WebService::answer(const HttpRequest &request)
+{
+    if (request.method == "POST" && request.path == "/api/jobs") {
+        try {
+            return submitJob(request);
+        } catch (const Refusal &refusal) {
+            return refusalResponse(refusal);
+        }
+    }
+    if (request.method == "GET" && request.path.starts_with(JobsPath)) {
+        std::string_view id = std::string_view(request.path).substr(JobsPath.size());
+        const bool wantsResult = id.ends_with("/result");
+        if (wantsResult) id.remove_suffix(std::string_view("/result").size());
+        const auto *job = m_jobs.find(id);
+        if (!job) return refusalResponse({404, "This job is no longer available."});
+        return wantsResult ? jobResult(*job) : jobStatus(*job);
+    }
+    const auto *file = request.method == "GET" ? staticFile(request.path) : nullptr;
+    if (!file) return {404, "text/plain; charset=utf-8", "Not found.\n", {}};
+    return {200, std::string(file->mimeType), std::string(file->content), {{"Cache-Control", "no-cache"}}};
 }
 
 void WebService::withFreshModels(std::function<void()> then)
 {
-    if (m_link.state() != BackendLink::State::Available) { then(); return; }
-    m_modelWaiters.append(std::move(then));
-    if (m_modelWaiters.size() > 1) return; // a request is already in flight: wait for its result
-    m_modelTimeout.start();
-    m_link.client()->requestModels();
+    if (!m_backend.isAvailable()) { then(); return; }
+    m_modelWaiters.push_back(std::move(then));
+    if (m_modelWaiters.size() > 1) return; // The answer to the request in flight serves this one too.
+    m_modelTimeout.start(ModelRefreshTimeout, [this] { finishModelRefresh(); });
+    m_backend.requestModels();
 }
 
 void WebService::finishModelRefresh()
 {
-    if (m_modelWaiters.isEmpty()) return;
     m_modelTimeout.stop();
-    const auto waiters = std::exchange(m_modelWaiters, {});
-    for (const auto &waiter : waiters) waiter();
+    for (const auto &waiter : std::exchange(m_modelWaiters, {})) waiter();
 }
 
-QJsonObject WebService::actionJson(int index) const
+Json WebService::actionStatus(const Action &action) const
 {
-    const ActionDefinition &definition = Actions[index];
-    QJsonObject action{{QStringLiteral("id"), QString::fromLatin1(definition.id)}, {QStringLiteral("title"), QString::fromLatin1(definition.title)}};
-    QJsonArray models;
-    for (const Nukleus::ModelInfo &model : m_link.client()->models(categoryOf(definition.kind)))
-        if (offers(definition.kind, model)) models.append(modelJson(model));
-    QString unavailable;
-    if (!supported(m_link.client(), definition.kind)) unavailable = QStringLiteral("unsupported-operation");
-    else if (models.isEmpty()) unavailable = QStringLiteral("no-model");
-    action.insert(QStringLiteral("available"), unavailable.isEmpty());
-    action.insert(QStringLiteral("unavailable"), unavailable.isEmpty() ? QJsonValue(QJsonValue::Null) : QJsonValue(unavailable));
-    action.insert(QStringLiteral("models"), unavailable.isEmpty() ? models : QJsonArray());
-    return action;
+    Json models = Json::array();
+    for (const auto &model : m_backend.models(action.category))
+        if (offers(action, model)) models.push_back(modelStatus(model));
+    const std::string unavailable = !m_backend.supports(std::string(action.operation)) ? "unsupported-operation" : models.empty() ? "no-model" : "";
+    if (!unavailable.empty()) models = Json::array();
+    return {{"id", action.id}, {"title", action.title}, {"available", unavailable.empty()}, {"unavailable", textOrNull(unavailable)}, {"models", models}};
 }
 
-void WebService::respondStatus(HttpResponder respond)
+HttpResponse WebService::status() const
 {
-    withFreshModels([this, respond = std::move(respond)] {
-        QString state = QStringLiteral("connecting");
-        if (m_link.state() == BackendLink::State::Available) state = QStringLiteral("available");
-        else if (m_link.state() == BackendLink::State::Unavailable) state = QStringLiteral("unavailable");
-        QJsonObject object{{QStringLiteral("state"), state}};
-        object.insert(QStringLiteral("reason"), m_link.reason().isEmpty() ? QJsonValue(QJsonValue::Null) : QJsonValue(m_link.reason()));
-        QJsonArray actions;
-        if (m_link.state() == BackendLink::State::Available)
-            for (int i = 0; i < int(std::size(Actions)); ++i) actions.append(actionJson(i));
-        object.insert(QStringLiteral("actions"), actions);
-        object.insert(QStringLiteral("defaults"), QJsonObject{{QStringLiteral("width"), 1024}, {QStringLiteral("height"), 1024},
-            {QStringLiteral("steps"), 28}, {QStringLiteral("cfgScale"), 7}, {QStringLiteral("seed"), -1}});
-        object.insert(QStringLiteral("limits"), QJsonObject{{QStringLiteral("imageBytes"), double(MaximumImageBytes)},
-            {QStringLiteral("jobImageBytes"), double(MaximumJobImageBytes)}, {QStringLiteral("references"), MaximumReferenceImages}});
-        HttpResponse response = jsonResponse(object);
-        addSecurityHeaders(response);
-        respond(std::move(response));
-    });
+    Json actions = Json::array();
+    if (m_backend.isAvailable())
+        for (const auto &action : Actions) actions.push_back(actionStatus(action));
+    const char *state = m_backend.isAvailable() ? "available" : m_backend.state() == Backend::State::Connecting ? "connecting" : "unavailable";
+    return jsonResponse({{"state", state}, {"reason", textOrNull(m_backend.reason())}, {"actions", actions},
+                         {"defaults", {{"width", DefaultSide}, {"height", DefaultSide}, {"steps", DefaultSteps}, {"cfgScale", DefaultCfgScale}, {"seed", -1}}},
+                         {"limits", {{"imageBytes", MaximumImageBytes}, {"jobImageBytes", MaximumJobImageBytes}, {"references", MaximumReferenceImages}}}});
 }
 
 HttpResponse WebService::submitJob(const HttpRequest &request)
 {
-    if (m_link.state() != BackendLink::State::Available) return errorResponse(502, QStringLiteral("Nukleus is unavailable."));
-    MultipartForm form;
-    if (!parseMultipart(request.headers.value("content-type"), request.body, &form)) return errorResponse(400, QStringLiteral("The request is not a valid form."));
-    // R13: the action names only image.generate, image.edit and image.animate jobs.
-    const QString actionId = form.fields.value(QStringLiteral("action"));
-    const ActionDefinition *definition = nullptr;
-    for (const ActionDefinition &candidate : Actions)
-        if (actionId == QLatin1String(candidate.id)) definition = &candidate;
-    if (!definition) return errorResponse(400, QStringLiteral("Unsupported action."));
-    const ActionKind kind = definition->kind;
-    if (!supported(m_link.client(), kind)) return errorResponse(400, QStringLiteral("This Nukleus service does not offer this action."));
-    if (m_waiting.size() >= MaximumWaitingJobs) return busyResponse(); // R35
+    if (!m_backend.isAvailable()) throw Refusal{502, "Nukleus is unavailable."};
+    const auto form = parseMultipart(request.header("content-type"), request.body);
+    if (!form) throw Refusal{400, "The request is not a valid form."};
+    const auto *action = std::find_if(Actions.begin(), Actions.end(), [id = form->field("action")](const Action &candidate) { return candidate.id == id; });
+    if (action == Actions.end()) throw Refusal{400, "Unsupported action."};
+    if (!m_backend.supports(std::string(action->operation))) throw Refusal{400, "This Nukleus service does not offer this action."};
+    if (m_waiting.size() >= MaximumWaitingJobs) throw Refusal{503, "The service is busy. Try again in a moment."};
+    const auto &models = m_backend.models(action->category);
+    const auto model = std::find_if(models.begin(), models.end(), [&, id = form->field("modelId")](const Json &candidate) {
+        return modelId(candidate) == id && offers(*action, candidate);
+    });
+    if (model == models.end()) throw Refusal{400, "Choose a model that can run this action."};
 
-    const QString modelId = form.fields.value(QStringLiteral("modelId"));
-    std::optional<Nukleus::ModelInfo> chosen;
-    for (const Nukleus::ModelInfo &model : m_link.client()->models(categoryOf(kind)))
-        if (model.id == modelId && offers(kind, model)) chosen = model;
-    if (!chosen) return errorResponse(400, QStringLiteral("Choose a model that can run this action."));
-
-    // The images of the action: its form fields, whether each is required, and how many it takes (R5-R7).
-    struct Input { const char *field; const char *role; bool required; int maximum; };
-    QList<Input> inputs;
-    switch (kind) {
-    case ActionKind::TextToImage: break;
-    case ActionKind::ImageToImage: inputs = {{"image", "source image", true, 1}}; break;
-    case ActionKind::Edit: inputs = {{"source", "source image", true, 1}, {"reference", "reference image", false, MaximumReferenceImages}}; break;
-    case ActionKind::ImageToVideo: inputs = {{"startImage", "start image", true, 1}, {"endImage", "end image", false, 1}}; break;
-    }
-    // A file input left empty reaches the server as an empty part: it is no image.
-    QList<MultipartFile> files;
-    for (const MultipartFile &file : form.files)
-        if (!(file.fileName.isEmpty() && file.data.isEmpty())) files.append(file);
-    qint64 total = 0;
-    for (const MultipartFile &file : files) {
-        const auto input = std::find_if(inputs.cbegin(), inputs.cend(), [&](const Input &candidate) { return file.name == QLatin1String(candidate.field); });
-        if (input == inputs.cend()) return errorResponse(400, QStringLiteral("This action takes no image named \"%1\".").arg(file.name));
-        total += file.data.size();
-    }
-    QList<QList<const MultipartFile *>> byInput;
-    for (const Input &input : inputs) {
-        QList<const MultipartFile *> chosenFiles;
-        for (const MultipartFile &file : files)
-            if (file.name == QLatin1String(input.field)) chosenFiles.append(&file);
-        if (chosenFiles.isEmpty() && input.required) return errorResponse(400, QStringLiteral("Choose a %1.").arg(QLatin1String(input.role)));
-        if (chosenFiles.size() > input.maximum) return errorResponse(400, QStringLiteral("Too many images for the %1.").arg(QLatin1String(input.role)));
-        byInput.append(chosenFiles);
-    }
-    // R8: size limits, before any image is decoded.
-    const auto labelOf = [](const MultipartFile &file, const Input &input) {
-        return file.fileName.isEmpty() ? QString::fromLatin1(input.role) : file.fileName;
-    };
-    for (int i = 0; i < inputs.size(); ++i)
-        for (const MultipartFile *file : byInput.at(i))
-            if (file->data.size() > MaximumImageBytes)
-                return errorResponse(413, QStringLiteral("The image \"%1\" is larger than 32 MiB.").arg(labelOf(*file, inputs.at(i))));
-    if (total > MaximumJobImageBytes) return errorResponse(413, QStringLiteral("The images of one job are limited to 96 MiB in all."));
-
-    // R36: the budget of an Edit image is the model's recommended width x height, 1024 x 1024 without one.
-    const QJsonObject recommended = chosen->recommendedOptions;
-    const qint64 budget = kind == ActionKind::Edit
-        ? qint64(recommended.value(QStringLiteral("width")).toInt(1024)) * recommended.value(QStringLiteral("height")).toInt(1024) : 0;
-    // R8, R36, R46: every image is decoded, so that one that cannot be read refuses the job, and an Edit image over the budget is scaled.
-    QList<QList<PreparedImage>> images;
-    for (int i = 0; i < inputs.size(); ++i) {
-        QList<PreparedImage> prepared;
-        for (const MultipartFile *file : byInput.at(i)) {
-            PreparedImage image;
-            QString message;
-            if (!prepareImage(file->data, labelOf(*file, inputs.at(i)), budget, &image, &message)) return errorResponse(400, message);
-            prepared.append(image);
-        }
-        images.append(prepared);
-    }
-
-    const auto number = [&](const char *name, auto fallback, auto *value) { return readNumber(form.fields, QLatin1String(name), fallback, value); };
-    const QString prompt = form.fields.value(QStringLiteral("prompt"));
-    const QString negativePrompt = form.fields.value(QStringLiteral("negativePrompt"));
-    Sender send;
-    Nukleus::ServiceClient *client = m_link.client();
-    if (kind == ActionKind::ImageToVideo) {
-        // R7: only the prompt, negative prompt, seed and images; mp4 when Nukleus can make it.
-        Nukleus::AnimationRequest animation;
-        animation.modelId = modelId;
-        animation.prompt = prompt;
-        animation.negativePrompt = negativePrompt;
-        if (prompt.trimmed().isEmpty()) return errorResponse(400, QStringLiteral("Enter a prompt."));
-        if (!number("seed", -1, &animation.seed)) return errorResponse(400, QStringLiteral("The seed must be a number."));
-        animation.startImage = images.at(0).first().data;
-        if (!images.at(1).isEmpty()) animation.endImage = images.at(1).first().data;
-        if (client->canAnimateMp4()) animation.parameters.insert(QStringLiteral("container"), QStringLiteral("mp4"));
-        send = [client, animation] { return client->submitAnimation(animation); };
-    } else {
-        Nukleus::ImageGenerationRequest generation;
-        generation.modelId = modelId;
-        generation.prompt = prompt;
-        generation.negativePrompt = negativePrompt;
-        bool valid = number("steps", recommended.value(QStringLiteral("steps")).toInt(28), &generation.steps)
-            && number("cfgScale", recommended.value(QStringLiteral("cfgScale")).toDouble(7.0), &generation.cfgScale)
-            && number("seed", -1, &generation.seed);
-        if (kind != ActionKind::Edit)
-            valid = valid && number("width", recommended.value(QStringLiteral("width")).toInt(1024), &generation.width)
-                && number("height", recommended.value(QStringLiteral("height")).toInt(1024), &generation.height);
-        if (!valid) return errorResponse(400, QStringLiteral("Width, height, steps, CFG scale and seed must be numbers."));
-        if (kind == ActionKind::ImageToImage) {
-            if (!number("strength", 0.55, &generation.baseImageStrength) || generation.baseImageStrength < 0 || generation.baseImageStrength > 1)
-                return errorResponse(400, QStringLiteral("The source image strength must be a number from 0 to 1."));
-            generation.baseImageData = images.at(0).first().data;
-        }
-        if (kind == ActionKind::Edit) {
-            if (prompt.trimmed().isEmpty()) return errorResponse(400, QStringLiteral("Enter an instruction for the edit."));
-            // R6: the source first, then the references; the job has the size of the source as sent.
-            generation.width = images.at(0).first().size.width();
-            generation.height = images.at(0).first().size.height();
-            generation.editImages.append(images.at(0).first().data);
-            for (const PreparedImage &reference : images.at(1)) generation.editImages.append(reference.data);
-            send = [client, generation] { return client->submitEdit(generation); };
-        } else {
-            send = [client, generation] { return client->submitGeneration(generation); };
-        }
-    }
-    const QString id = m_jobs.add().id;
-    enqueue(id, std::move(send));
-    return jsonResponse({{QStringLiteral("id"), id}}, 200);
-}
-
-void WebService::enqueue(const QString &jobId, Sender send)
-{
-    m_waiting.append({jobId, std::move(send)});
+    auto images = readImages(*action, *form, *model);
+    WaitingJob job;
+    job.operation = action->operation;
+    job.options = action->kind == ActionKind::ImageToVideo ? animationOptions(*form, !images[1].empty(), m_backend.supports("image.animate.mp4"))
+                                                           : imageOptions(*action, *form, *model, images);
+    job.options["modelId"] = modelId(*model);
+    for (auto &field : images)
+        for (auto &image : field) job.images.push_back(std::move(image.data));
+    const auto id = m_jobs.add().id;
+    job.id = id;
+    m_waiting.push_back(std::move(job));
     sendNext();
+    return jsonResponse({{"id", id}});
 }
 
-// Sends the next waiting job, only when no job's images are being sent: nukleusd refuses a submission
-// on a connection with an upload pending (R35).
 void WebService::sendNext()
 {
-    while (!m_sending && !m_waiting.isEmpty()) {
-        const Waiting next = m_waiting.takeFirst();
-        WebJob *job = m_jobs.find(next.jobId);
-        if (!job) continue; // no longer held (R44): nothing to show for it
-        const QString sdkId = next.send();
-        if (sdkId.isEmpty()) {
+    while (m_uploading.empty() && !m_waiting.empty()) {
+        auto next = std::move(m_waiting.front());
+        m_waiting.pop_front();
+        auto *job = m_jobs.find(next.id);
+        if (!job) continue; // Too old to be kept: nobody can see its result.
+        if (!m_backend.isAvailable()) {
             job->state = WebJob::State::Failed;
-            job->error = m_link.state() == BackendLink::State::Available ? QStringLiteral("Nukleus cannot run this request.")
-                                                                         : QStringLiteral("Nukleus is unavailable.");
+            job->error = "Nukleus is unavailable.";
             continue;
         }
-        job->sdkId = sdkId;
-        m_sendingSdkId = sdkId;
-        m_sending = true;
+        job->backendId = m_backend.submit(next.operation, next.options, std::move(next.images));
+        m_uploading = job->backendId;
     }
 }
 
-void WebService::releaseSending(const QString &sdkId)
+void WebService::uploadIsOver(const std::string &backendId)
 {
-    if (!m_sending || sdkId != m_sendingSdkId) return;
-    m_sending = false;
-    m_sendingSdkId.clear();
+    if (m_uploading != backendId) return;
+    m_uploading.clear();
     sendNext();
 }
 
-HttpResponse WebService::jobResponse(const QString &id)
+void WebService::jobQueued(const std::string &backendId, int position)
 {
-    WebJob *job = m_jobs.find(id);
-    if (!job) return errorResponse(404, QStringLiteral("This job is no longer available."));
-    static const char *const states[] = {"queued", "running", "finished", "failed"};
-    QJsonObject object{{QStringLiteral("id"), job->id}, {QStringLiteral("state"), QString::fromLatin1(states[int(job->state)])}};
-    object.insert(QStringLiteral("queuePosition"), job->queuePosition >= 0 ? QJsonValue(job->queuePosition) : QJsonValue(QJsonValue::Null));
-    object.insert(QStringLiteral("progress"), job->progress >= 0 ? QJsonValue(job->progress) : QJsonValue(QJsonValue::Null));
-    object.insert(QStringLiteral("error"), job->error.isEmpty() ? QJsonValue(QJsonValue::Null) : QJsonValue(job->error));
-    if (job->state == WebJob::State::Finished) object.insert(QStringLiteral("mimeType"), QString::fromLatin1(job->mimeType));
-    return jsonResponse(object);
-}
-
-HttpResponse WebService::resultResponse(const QString &id)
-{
-    WebJob *job = m_jobs.find(id);
-    if (!job) return errorResponse(404, QStringLiteral("This job is no longer available."));
-    if (job->state != WebJob::State::Finished) return errorResponse(409, QStringLiteral("This job has no result."));
-    HttpResponse response;
-    response.contentType = job->mimeType;
-    response.body = job->result;
-    response.headers.emplaceBack("Cache-Control", "no-store");
-    response.headers.emplaceBack("Content-Disposition", "attachment; filename=\"nukleus-" + job->id.left(8).toLatin1() + '.' + extensionFor(job->mimeType) + '"');
-    return response;
-}
-
-void WebService::onJobStateChanged(const QString &sdkId, Nukleus::JobState state, int queuePosition)
-{
-    // Nukleus has the job's images once it reports anything but an upload.
-    if (state != Nukleus::JobState::Uploading) releaseSending(sdkId);
-    WebJob *job = m_jobs.findBySdkId(sdkId);
-    if (!job || job->state == WebJob::State::Finished || job->state == WebJob::State::Failed) return;
-    if (state == Nukleus::JobState::Queued) {
+    if (auto *job = m_jobs.findByBackendId(backendId); job && !job->isOver()) {
         job->state = WebJob::State::Queued;
-        if (queuePosition >= 0) job->queuePosition = queuePosition;
-    } else if (state == Nukleus::JobState::Running) {
+        if (position >= 0) job->queuePosition = position;
+    }
+    uploadIsOver(backendId);
+}
+
+void WebService::jobRunning(const std::string &backendId, int percentage)
+{
+    if (auto *job = m_jobs.findByBackendId(backendId); job && !job->isOver()) {
         job->state = WebJob::State::Running;
         job->queuePosition = -1;
-        if (job->progress < 0) job->progress = 0;
+        job->progress = percentage >= 0 ? percentage : std::max(job->progress, 0);
     }
+    uploadIsOver(backendId);
 }
 
-void WebService::onProgress(const QString &sdkId, const Nukleus::GenerationProgress &progress)
+void WebService::jobFinished(Backend::JobResult result)
 {
-    WebJob *job = m_jobs.findBySdkId(sdkId);
-    if (!job || job->state == WebJob::State::Finished || job->state == WebJob::State::Failed) return;
-    job->state = WebJob::State::Running;
-    job->queuePosition = -1;
-    job->progress = qBound(0, progress.percentage, 100);
-}
-
-void WebService::onImageJobFinished(const Nukleus::ImageJobResult &result)
-{
-    finishJob(result.jobId, result.succeeded, result.imageData,
-              result.mimeType.isEmpty() ? QByteArray("image/png") : result.mimeType.toLatin1(), result.message);
-}
-
-void WebService::onAnimationFinished(const Nukleus::AnimationResult &result)
-{
-    finishJob(result.jobId, result.succeeded, result.videoData,
-              result.mimeType.isEmpty() ? QByteArray("video/webm") : result.mimeType.toLatin1(), result.message);
-}
-
-void WebService::finishJob(const QString &sdkId, bool succeeded, const QByteArray &data, const QByteArray &mimeType, const QString &message)
-{
-    if (WebJob *job = m_jobs.findBySdkId(sdkId)) { // none when no longer held (R44)
-        if (succeeded) {
-            job->state = WebJob::State::Finished;
-            job->progress = 100;
-            job->result = data;
-            job->mimeType = mimeType;
-        } else {
-            job->state = WebJob::State::Failed;
-            job->error = message.isEmpty() ? QStringLiteral("The job failed.") : message;
-        }
+    if (auto *job = m_jobs.findByBackendId(result.jobId)) {
+        job->state = result.succeeded ? WebJob::State::Finished : WebJob::State::Failed;
         job->queuePosition = -1;
+        if (result.succeeded) {
+            job->progress = 100;
+            job->result = std::move(result.data);
+            job->mimeType = result.mimeType;
+        } else {
+            job->error = result.error.empty() ? "The job failed." : result.error;
+        }
     }
-    releaseSending(sdkId);
+    uploadIsOver(result.jobId);
 }
 
-void WebService::handle(const HttpRequest &request, HttpResponder respond)
+HttpResponse WebService::jobStatus(const WebJob &job) const
 {
-    if (request.method == "GET" && request.path == "/api/status") {
-        respondStatus(std::move(respond));
-        return;
-    }
-    HttpResponse response;
-    const QString path = QString::fromLatin1(request.path);
-    static const QString jobsPrefix = QStringLiteral("/api/jobs/");
-    if (request.method == "POST" && path == QLatin1String("/api/jobs")) {
-        response = submitJob(request);
-    } else if (request.method == "GET" && path.startsWith(jobsPrefix)) {
-        const QString rest = path.mid(jobsPrefix.size());
-        if (rest.endsWith(QLatin1String("/result"))) response = resultResponse(rest.chopped(7));
-        else response = jobResponse(rest);
-    } else if (request.method == "GET") {
-        bool found = false;
-        for (const StaticFile &file : StaticFiles) {
-            if (request.path != file.path) continue;
-            QFile resource(QString::fromLatin1(file.resource));
-            if (!resource.open(QIODevice::ReadOnly)) break;
-            response.contentType = file.mimeType;
-            response.body = resource.readAll();
-            response.headers.emplaceBack("Cache-Control", "no-cache");
-            found = true;
-            break;
-        }
-        if (!found) response = notFound();
-    } else {
-        response = notFound();
-    }
-    addSecurityHeaders(response);
-    respond(std::move(response));
+    static constexpr std::array<const char *, 4> States{"queued", "running", "finished", "failed"};
+    Json status{{"id", job.id}, {"state", States[static_cast<std::size_t>(job.state)]}, {"queuePosition", countOrNull(job.queuePosition)},
+                {"progress", countOrNull(job.progress)}, {"error", textOrNull(job.error)}};
+    if (job.state == WebJob::State::Finished) status["mimeType"] = job.mimeType;
+    return jsonResponse(status);
 }
+
+HttpResponse WebService::jobResult(const WebJob &job) const
+{
+    if (job.state != WebJob::State::Finished) return refusalResponse({409, "This job has no result."});
+    const auto name = "nukleus-" + job.id.substr(0, 8) + "." + std::string(extensionFor(job.mimeType));
+    return {200, job.mimeType, job.result, {{"Cache-Control", "no-store"}, {"Content-Disposition", "attachment; filename=\"" + name + "\""}}};
 }
+} // namespace nukleus::web

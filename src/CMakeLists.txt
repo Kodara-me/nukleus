@@ -3,6 +3,8 @@ add_subdirectory(protocol)
 find_package(Threads REQUIRED)
 find_package(Boost 1.86 REQUIRED COMPONENTS filesystem process)
 find_package(CURL REQUIRED)
+find_package(JPEG REQUIRED)
+find_package(PNG 1.6 REQUIRED)
 
 # What the executables share: files, processes, logs, the command line and, on Windows, the Service Control Manager
 # host.
@@ -101,7 +103,40 @@ add_executable(nukleusctl cli/nukleusctl-main.cpp)
 target_link_libraries(nukleusctl PRIVATE nukleus-cli nukleus-warnings)
 install(TARGETS nukleusctl RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
-install(TARGETS nukleusd RUNTIME DESTINATION ${CMAKE_INSTALL_LIBEXECDIR}/nukleus)
+# The web interface. Its page is built into the program.
+file(GLOB web_ui CONFIGURE_DEPENDS web/ui/*)
+add_custom_command(
+    OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/StaticFiles.cpp
+    COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/web/ui -DOUTPUT=${CMAKE_CURRENT_BINARY_DIR}/StaticFiles.cpp
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/web/EmbedFiles.cmake
+    DEPENDS ${web_ui} web/EmbedFiles.cmake
+    VERBATIM)
+add_library(nukleus-web-core STATIC
+    ${CMAKE_CURRENT_BINARY_DIR}/StaticFiles.cpp
+    web/Backend.cpp
+    web/Backend.h
+    web/HostRules.cpp
+    web/HostRules.h
+    web/HttpServer.cpp
+    web/HttpServer.h
+    web/ImageUpload.cpp
+    web/ImageUpload.h
+    web/JobStore.cpp
+    web/JobStore.h
+    web/Multipart.cpp
+    web/Multipart.h
+    web/StaticFiles.h
+    web/WebConfig.cpp
+    web/WebConfig.h
+    web/WebService.cpp
+    web/WebService.h
+)
+target_include_directories(nukleus-web-core PUBLIC web)
+target_link_libraries(nukleus-web-core PUBLIC nukleus-client PRIVATE JPEG::JPEG PNG::PNG nukleus-warnings)
+add_executable(nukleus-web web/nukleus-web-main.cpp)
+target_link_libraries(nukleus-web PRIVATE nukleus-web-core nukleus-warnings)
+
+install(TARGETS nukleus-web nukleusd RUNTIME DESTINATION ${CMAKE_INSTALL_LIBEXECDIR}/nukleus)
 
 if(NUKLEUS_BUILD_QT_SDK)
     add_subdirectory(sdk)

@@ -4,6 +4,7 @@
 #include "WebSocket.h"
 
 #include <nukleus/protocol/Json.h>
+#include <nukleus/protocol/Progress.h>
 
 #include <boost/asio/ip/tcp.hpp>
 
@@ -13,8 +14,6 @@
 
 namespace nukleus
 {
-constexpr std::uint16_t DefaultServicePort = 9384;
-
 // One WebSocket connection to nukleusd, which introduces itself with the token as soon as it opens. The answer,
 // "authenticated" or an error, is an ordinary message.
 class ServiceConnection

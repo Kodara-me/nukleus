@@ -1,55 +1,30 @@
 #include "JobStore.h"
 
-#include <QRandomGenerator>
+#include "Files.h"
 
-namespace NukleusWeb
-{
-namespace
-{
-QString randomId()
-{
-    QByteArray bytes(16, Qt::Uninitialized);
-    QRandomGenerator::system()->fillRange(reinterpret_cast<quint32 *>(bytes.data()), 4);
-    return QString::fromLatin1(bytes.toHex());
-}
-}
+#include <algorithm>
 
-JobStore::JobStore(int capacity)
-    : m_capacity(capacity)
+namespace nukleus::web
 {
-}
-
-WebJob &JobStore::add(const QString &sdkId)
+WebJob &JobStore::add()
 {
     WebJob job;
-    do job.id = randomId(); while (find(job.id));
-    job.sdkId = sdkId;
-    m_jobs.append(job);
-    while (m_jobs.size() > m_capacity) m_jobs.removeFirst();
-    return m_jobs.last();
+    job.id = files::randomHex(32);
+    m_jobs.push_back(std::move(job));
+    if (m_jobs.size() > m_capacity) m_jobs.pop_front();
+    return m_jobs.back();
 }
 
-bool JobStore::isWellFormedId(const QString &id)
+WebJob *JobStore::find(std::string_view id)
 {
-    if (id.size() != 32) return false;
-    for (const QChar c : id)
-        if (!((c >= u'0' && c <= u'9') || (c >= u'a' && c <= u'f'))) return false;
-    return true;
+    const auto job = std::find_if(m_jobs.begin(), m_jobs.end(), [id](const WebJob &candidate) { return candidate.id == id; });
+    return job == m_jobs.end() ? nullptr : &*job;
 }
 
-WebJob *JobStore::find(const QString &id)
+WebJob *JobStore::findByBackendId(std::string_view backendId)
 {
-    if (!isWellFormedId(id)) return nullptr;
-    for (WebJob &job : m_jobs)
-        if (job.id == id) return &job;
-    return nullptr;
+    if (backendId.empty()) return nullptr;
+    const auto job = std::find_if(m_jobs.begin(), m_jobs.end(), [&](const WebJob &candidate) { return candidate.backendId == backendId; });
+    return job == m_jobs.end() ? nullptr : &*job;
 }
-
-WebJob *JobStore::findBySdkId(const QString &sdkId)
-{
-    if (sdkId.isEmpty()) return nullptr;
-    for (WebJob &job : m_jobs)
-        if (job.sdkId == sdkId) return &job;
-    return nullptr;
-}
-}
+} // namespace nukleus::web

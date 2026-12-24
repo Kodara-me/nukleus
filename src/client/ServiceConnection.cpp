@@ -11,7 +11,6 @@ namespace
 using boost::asio::ip::tcp;
 using boost::system::error_code;
 
-constexpr int ProtocolVersion = 3;
 constexpr auto ConnectTimeout = std::chrono::seconds(10);
 // Results are images and videos.
 constexpr std::uint64_t MaximumMessageBytes = 1024ULL * 1024 * 1024;

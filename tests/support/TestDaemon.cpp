@@ -273,9 +273,9 @@ ProcessCommand TestDaemon::command() const
     return {files::fromUtf8(environmentValue("NUKLEUSD", NUKLEUSD_EXECUTABLE)), all, root(), environment};
 }
 
-void TestDaemon::start()
+void TestDaemon::start(std::uint16_t port)
 {
-    m_port = freePort();
+    m_port = port ? port : freePort();
     m_process = std::make_unique<ChildProcess>(m_context);
     m_process->start(command(), {}, {});
     const bool listening = eventually([this] {

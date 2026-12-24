@@ -1,25 +1,29 @@
 #pragma once
-#include <QByteArray>
-#include <QHash>
-#include <QList>
-#include <QString>
 
-namespace NukleusWeb
+#include <map>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace nukleus::web
 {
 struct MultipartFile
 {
-    QString name;     // the form field
-    QString fileName;
-    QByteArray data;
+    std::string name; // The form field.
+    std::string fileName;
+    std::string data;
 };
 
 struct MultipartForm
 {
-    QHash<QString, QString> fields;
-    QList<MultipartFile> files;
+    std::map<std::string, std::string, std::less<>> fields;
+    std::vector<MultipartFile> files;
+
+    // Empty when the form has no such field.
+    std::string field(std::string_view name) const;
 };
 
-// Parses a `multipart/form-data` body. Returns false when the content type has no boundary or the
-// body is malformed.
-bool parseMultipart(const QByteArray &contentType, const QByteArray &body, MultipartForm *form);
-}
+// Parses a `multipart/form-data` body. Nothing when the content type has no boundary or the body is malformed.
+std::optional<MultipartForm> parseMultipart(std::string_view contentType, std::string_view body);
+} // namespace nukleus::web
