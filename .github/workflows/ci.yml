@@ -1,5 +1,5 @@
-# Builds Nukleus and runs every test for every push to main and every pull request. Ardoise is
-# cloned by CMake at its pinned tag; sd-cli and llama.cpp are not needed, the tests use fakes.
+# Builds Nukleus and runs every test for every push to main and every pull request. The packages are
+# the ones the README lists; sd-cli and llama.cpp are not needed, the tests use fakes.
 name: CI
 
 on:
@@ -17,27 +17,67 @@ concurrency:
 
 jobs:
   build-and-test:
-    name: Build and test (Arch Linux)
+    name: ${{ matrix.name }}
     runs-on: ubuntu-latest
-    container: archlinux:base-devel
+    container: fedora:45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Build and test (Fedora)
+            options: -DCMAKE_BUILD_TYPE=Release
+          - name: Address and undefined behavior sanitizers (Fedora)
+            packages: libasan libubsan
+            options: >-
+              -DCMAKE_BUILD_TYPE=Debug
+              -DCMAKE_C_FLAGS=-fsanitize=address,undefined
+              -DCMAKE_CXX_FLAGS=-fsanitize=address,undefined
+    env:
+      UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
     steps:
       - name: Install dependencies
+        # The first lines are the README's list; the last one is what a bare container lacks.
         run: |
-          pacman -Syu --noconfirm --needed \
-            git cmake ninja qt6-base qt6-websockets qt6-svg qt6-tools libarchive
+          dnf install -y git cmake ninja-build gcc gcc-c++ boost-devel json-devel \
+            libcurl-devel libpng-devel libjpeg-turbo-devel \
+            libadwaita-devel libsoup3-devel json-glib-devel libsecret-devel \
+            xorg-x11-server-Xvfb util-linux-script \
+            util-linux diffutils findutils procps-ng ${{ matrix.packages }}
 
       - name: Check out
         uses: actions/checkout@v4
 
-      - name: Configure
-        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-
       - name: Build
-        run: cmake --build build
+        run: |
+          cmake -S . -B build -G Ninja ${{ matrix.options }}
+          cmake --build build
 
       - name: Test
         # The installer tests refuse to run as root without SUDO_USER, as on a real system.
         run: |
+          command -v xvfb-run
           useradd --create-home tester
           chown -R tester: "$GITHUB_WORKSPACE"
-          su tester -c "cd '$GITHUB_WORKSPACE' && QT_QPA_PLATFORM=offscreen ctest --test-dir build --output-on-failure"
+          su tester -c "cd '$GITHUB_WORKSPACE' && ctest --test-dir build -j4 --output-on-failure"
+
+  qt-sdk:
+    # The only part of the repository that uses Qt, kept as it is for the applications that still need it.
+    name: Frozen Qt SDK (Fedora)
+    runs-on: ubuntu-latest
+    container: fedora:45
+    steps:
+      - name: Install dependencies
+        run: |
+          dnf install -y git cmake ninja-build gcc-c++ boost-devel json-devel \
+            libcurl-devel libpng-devel libjpeg-turbo-devel \
+            qt6-qtbase-devel qt6-qtwebsockets-devel libarchive-devel
+
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Build and test
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DNUKLEUS_BUILD_MANAGER=OFF -DNUKLEUS_BUILD_QT_SDK=ON
+          cmake --build build --target nukleus-sdk-test
+          QT_QPA_PLATFORM=offscreen ctest --test-dir build -R '^nukleus-sdk-test$' --no-tests=error --output-on-failure
