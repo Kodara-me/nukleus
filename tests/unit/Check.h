@@ -47,9 +47,11 @@ void checkEqual(const Actual &actual, const Expected &expected, const char *text
     std::cerr << file << ':' << line << ": " << text << "\n  actual:   " << actual << "\n  expected: " << expected << '\n';
 }
 
-inline int runUnitTests()
+// Runs every test, or those of one part when the tests are split to run side by side.
+inline int runUnitTests(std::size_t part = 0, std::size_t parts = 1)
 {
-    for (const auto &test : unitTests()) {
+    for (std::size_t index = part; index < unitTests().size(); index += parts) {
+        const auto &test = unitTests()[index];
         const int before = failedChecks();
         test.run();
         std::cout << (failedChecks() == before ? "PASS " : "FAIL ") << test.name << '\n';

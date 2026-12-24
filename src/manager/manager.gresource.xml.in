@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gresources>
+  <gresource prefix="/me/kodara/NukleusManager/icons/hicolor">
+    <file alias="128x128/apps/@APPLICATION_ID@.png">nukleus-manager-128.png</file>
+    <file alias="512x512/apps/@APPLICATION_ID@.png">nukleus-manager-512.png</file>
+  </gresource>
+</gresources>

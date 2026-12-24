@@ -138,6 +138,9 @@ target_link_libraries(nukleus-web PRIVATE nukleus-web-core nukleus-warnings)
 
 install(TARGETS nukleus-web nukleusd RUNTIME DESTINATION ${CMAKE_INSTALL_LIBEXECDIR}/nukleus)
 
+if(NUKLEUS_BUILD_MANAGER)
+    add_subdirectory(manager)
+endif()
 if(NUKLEUS_BUILD_QT_SDK)
     add_subdirectory(sdk)
 endif()

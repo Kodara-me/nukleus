@@ -1,0 +1,5 @@
+# What the libraries keep until the end of the program.
+leak:libfontconfig.so
+leak:libEGL
+leak:libgallium
+leak:libGLX

@@ -11,7 +11,16 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    option(NUKLEUS_BUILD_MANAGER "Build the graphical manager, a GNOME application" ON)
+endif()
 option(NUKLEUS_BUILD_QT_SDK "Build the frozen Qt SDK, for applications that still use it" OFF)
+
+if(NUKLEUS_BUILD_MANAGER)
+    enable_language(C)
+    set(CMAKE_C_STANDARD 17)
+    set(CMAKE_C_STANDARD_REQUIRED ON)
+endif()
 
 include(GNUInstallDirs)
 include(CTest)
