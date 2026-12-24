@@ -17,6 +17,10 @@ add_library(nukleus-service STATIC
     service/Log.h
     service/ServiceHost.h
     service/Timer.h
+    service/Url.cpp
+    service/Url.h
+    service/WebSocket.cpp
+    service/WebSocket.h
 )
 if(WIN32)
     target_sources(nukleus-service PRIVATE service/WindowsServiceHost.cpp)
@@ -71,16 +75,31 @@ add_library(nukleus-daemon-core STATIC
     daemon/ToolOutput.cpp
     daemon/ToolOutput.h
     daemon/TrainingJobs.cpp
-    daemon/Url.cpp
-    daemon/Url.h
-    daemon/WebSocketServer.cpp
-    daemon/WebSocketServer.h
 )
 target_include_directories(nukleus-daemon-core PUBLIC daemon)
 target_link_libraries(nukleus-daemon-core PUBLIC nukleus-service PRIVATE CURL::libcurl nukleus-warnings)
 
 add_executable(nukleusd daemon/nukleusd-main.cpp)
 target_link_libraries(nukleusd PRIVATE nukleus-daemon-core nukleus-warnings)
+
+# The client side of the protocol, for the programs that talk to nukleusd.
+add_library(nukleus-client STATIC
+    client/LocalFileServer.cpp
+    client/LocalFileServer.h
+    client/ModelList.cpp
+    client/ModelList.h
+    client/ServiceConnection.cpp
+    client/ServiceConnection.h
+)
+target_include_directories(nukleus-client PUBLIC client)
+target_link_libraries(nukleus-client PUBLIC nukleus-service PRIVATE nukleus-warnings)
+
+add_library(nukleus-cli STATIC cli/ModelCommands.cpp cli/ModelCommands.h)
+target_include_directories(nukleus-cli PUBLIC cli)
+target_link_libraries(nukleus-cli PUBLIC nukleus-client PRIVATE nukleus-warnings)
+add_executable(nukleusctl cli/nukleusctl-main.cpp)
+target_link_libraries(nukleusctl PRIVATE nukleus-cli nukleus-warnings)
+install(TARGETS nukleusctl RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 install(TARGETS nukleusd RUNTIME DESTINATION ${CMAKE_INSTALL_LIBEXECDIR}/nukleus)
 

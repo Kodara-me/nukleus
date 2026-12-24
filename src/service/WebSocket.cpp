@@ -1,4 +1,4 @@
-#include "WebSocketServer.h"
+#include "WebSocket.h"
 
 #include "Log.h"
 
@@ -45,6 +45,16 @@ void WebSocketClient::start()
     });
 }
 
+void WebSocketClient::connect(const std::string &host)
+{
+    m_stream.async_handshake(host, "/", [self = shared_from_this()](error_code error) {
+        if (error) { self->disconnected(); return; }
+        self->m_open = true;
+        if (const auto events = self->m_events.lock(); events && events->opened) events->opened(self);
+        self->read();
+    });
+}
+
 void WebSocketClient::read()
 {
     m_stream.async_read(m_buffer, [self = shared_from_this()](error_code error, std::size_t) {
@@ -79,6 +89,7 @@ void WebSocketClient::writeNext()
 
 void WebSocketClient::close()
 {
+    if (!m_open && !m_closing) { disconnected(); return; } // The handshake is not over.
     m_closing = true;
     m_open = false;
     if (!m_outgoing.empty()) return; // Called again once they are sent.

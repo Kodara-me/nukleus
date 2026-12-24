@@ -21,6 +21,8 @@ struct ClientEvents
     std::function<void(const ClientPtr &, std::string)> text;
     std::function<void(const ClientPtr &, std::string)> binary;
     std::function<void(const ClientPtr &)> closed;
+    // Only for a connection opened with connect().
+    std::function<void(const ClientPtr &)> opened = {};
 };
 
 // One connection. Messages are sent in order; sending to a client that left does nothing.
@@ -31,6 +33,8 @@ public:
 
     // Answers the WebSocket handshake, then reads messages.
     void start();
+    // The same from the other side: asks the server at the end of the socket for the handshake.
+    void connect(const std::string &host);
     bool isOpen() const { return m_open; }
     bool isLoopback() const { return m_peer.is_loopback(); }
     std::string address() const { return m_peer.to_string(); }

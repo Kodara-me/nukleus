@@ -6,7 +6,7 @@
 #include "LoraTrainerRunner.h"
 #include "ModelCatalog.h"
 #include "SdCliRunner.h"
-#include "WebSocketServer.h"
+#include "WebSocket.h"
 
 #include <nukleus/protocol/ModelRouting.h>
 #include <nukleus/protocol/Progress.h>
