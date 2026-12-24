@@ -1,21 +1,19 @@
 #pragma once
 
-#include <QString>
-#include <QtGlobal>
-
+#include <functional>
 #include <memory>
+#include <string_view>
 
-namespace NukleusService
+namespace nukleus
 {
-#ifdef Q_OS_WIN
+#ifdef _WIN32
 // Lets an executable run under the Windows Service Control Manager (SCM) or from a console, with the same code.
-// Create it right after the QCoreApplication: when the SCM started the process it reports the service's states,
-// and a Stop or shutdown request quits the application's event loop (on the main thread). From a console every
-// call does nothing, so the executable behaves as before.
+// When the SCM started the process it reports the service's states, and a Stop or shutdown request calls the
+// stop function, from another thread. From a console every call does nothing, so the executable behaves as before.
 class ServiceHost
 {
 public:
-    explicit ServiceHost(const QString &serviceName);
+    ServiceHost(std::string_view serviceName, std::function<void()> stop);
     ~ServiceHost();
     ServiceHost(const ServiceHost &) = delete;
     ServiceHost &operator=(const ServiceHost &) = delete;
@@ -40,7 +38,7 @@ private:
 class ServiceHost
 {
 public:
-    explicit ServiceHost(const QString &) {}
+    ServiceHost(std::string_view, std::function<void()>) {}
     bool isService() const { return false; }
     void startPending() {}
     void running() {}
@@ -48,4 +46,4 @@ public:
     void stopped() {}
 };
 #endif
-}
+} // namespace nukleus

@@ -1,140 +1,117 @@
 #include "ProcessTree.h"
 
-#include <QDebug>
-#include <QProcess>
+#include "Log.h"
 
-#ifdef Q_OS_WIN
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
+#include <thread>
+#include <utility>
+
+#ifdef _WIN32
 #include <windows.h>
 #include <tlhelp32.h>
 #else
 #include <cerrno>
+#include <charconv>
 #include <csignal>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <sys/types.h>
 #include <unistd.h>
-#ifdef Q_OS_LINUX
-#include <sys/prctl.h>
-#include <QDir>
-#include <QFile>
-#endif
 #endif
 
+namespace nukleus
+{
 namespace
 {
-constexpr int PollIntervalMs = 20;
+using namespace std::chrono_literals;
+constexpr auto PollInterval = 20ms;
 // SIGTERM's grace period before the whole group is killed (Linux).
-constexpr qint64 TerminateGraceMs = 3000;
+constexpr auto TerminateGrace = 3s;
 // A process that survives SIGKILL for this long is stuck in the kernel; stop waiting for it.
-constexpr qint64 GiveUpMs = 30000;
+constexpr auto GiveUp = 30s;
 
-#ifdef Q_OS_LINUX
-// True when a process of the group is alive. kill(-pgid, 0) also succeeds while the group only holds
-// zombies, which stay until their parent reaps them; a parent that never does (a container's PID 1) would
-// keep the group "running" forever, so every process of the group is looked at: only a state other than Z counts.
-bool groupHasLiveProcess(pid_t group)
+#ifdef __linux__
+// True when a process of the group is alive. kill(-pgid, 0) also succeeds while the group only holds zombies,
+// which stay until their parent reaps them; a parent that never does (a container's PID 1) would keep the group
+// "running" forever, so every process of the group is looked at: only a state other than Z counts.
+bool groupHasLiveProcess(std::int64_t group)
 {
-    const QStringList entries = QDir(QStringLiteral("/proc")).entryList(QDir::Dirs | QDir::NoDotAndDotDot);
-    for (const QString &entry : entries) {
-        bool numeric = false;
-        entry.toLongLong(&numeric);
-        if (!numeric) continue;
-        QFile file(QStringLiteral("/proc/%1/stat").arg(entry));
-        if (!file.open(QIODevice::ReadOnly)) continue;
-        const QByteArray line = file.readLine();
+    std::error_code error;
+    for (const auto &entry : std::filesystem::directory_iterator("/proc", error)) {
+        const auto name = entry.path().filename().string();
+        if (name.find_first_not_of("0123456789") != std::string::npos) continue;
+        std::ifstream file(entry.path() / "stat");
+        std::string line;
+        if (!std::getline(file, line)) continue;
         // "pid (comm) state ppid pgrp ...": the name may hold spaces and parentheses, so start after the last ')'.
-        const qsizetype close = line.lastIndexOf(')');
-        if (close < 0) continue;
-        const QList<QByteArray> fields = line.mid(close + 1).trimmed().split(' ');
-        if (fields.size() < 3) continue;
-        if (fields.at(0) == "Z" || fields.at(0) == "X") continue;
-        if (fields.at(2).toLongLong() == static_cast<qint64>(group)) return true;
+        const auto close = line.rfind(')');
+        if (close == std::string::npos) continue;
+        std::istringstream fields(line.substr(close + 1));
+        std::string state;
+        std::int64_t parent = 0;
+        std::int64_t processGroup = 0;
+        if (!(fields >> state >> parent >> processGroup) || state == "Z" || state == "X") continue;
+        if (processGroup == group) return true;
     }
     return false;
 }
 #endif
-}
-
-ProcessTree::ProcessTree(QObject *parent)
-    : QObject(parent)
-{
-    m_poll.setInterval(PollIntervalMs);
-    connect(&m_poll, &QTimer::timeout, this, &ProcessTree::poll);
-}
+} // namespace
 
 ProcessTree::~ProcessTree()
 {
-    m_poll.stop();
-    // Nothing of the tree outlives its owner: the job object kills on close, the group is killed here.
-#ifdef Q_OS_WIN
+#ifdef _WIN32
     if (m_job) {
         TerminateJobObject(static_cast<HANDLE>(m_job), 1);
         CloseHandle(static_cast<HANDLE>(m_job));
     }
 #else
-    if (isRunning()) ::kill(-static_cast<pid_t>(m_group), SIGKILL);
+    if (!isRunning()) return;
+    ::kill(-static_cast<pid_t>(m_group), SIGKILL);
+    // The caller may remove the files these processes were writing.
+    const auto deadline = std::chrono::steady_clock::now() + TerminateGrace;
+    while (isRunning() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(PollInterval);
 #endif
 }
 
-void ProcessTree::prepare(QProcess &process)
+bool ProcessTree::attach(const ChildProcess &process, std::string *error)
 {
-#ifdef Q_OS_WIN
-    // Started suspended, so that the process joins the job before it can start a child.
-    process.setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments *arguments) {
-        arguments->flags |= CREATE_SUSPENDED;
-    });
-#else
-    process.setChildProcessModifier([] {
-        ::setpgid(0, 0);
-#ifdef Q_OS_LINUX
-        // A crashed daemon takes the direct child with it; the rest of the group ends with the service's
-        // control group.
-        ::prctl(PR_SET_PDEATHSIG, SIGTERM);
-#endif
-    });
-#endif
-}
-
-bool ProcessTree::attach(const QProcess &process, QString *error)
-{
-    const auto fail = [error](const QString &message) {
-        if (error) *error = message;
+    const auto fail = [error](std::string message) {
+        if (error) *error = std::move(message);
         return false;
     };
-    const qint64 processId = process.processId();
-    if (processId <= 0) return fail(tr("The process has no identifier"));
-#ifdef Q_OS_WIN
+    const auto processId = process.id();
+    if (processId <= 0) return fail("The process has no identifier");
+#ifdef _WIN32
+    const auto failWithCode = [&fail](std::string_view action, DWORD code) {
+        return fail(std::string(action) + " (error " + std::to_string(code) + ")");
+    };
     HANDLE job = CreateJobObjectW(nullptr, nullptr);
-    if (!job) return fail(tr("Could not create a job object (error %1)").arg(GetLastError()));
+    if (!job) return failWithCode("Could not create a job object", GetLastError());
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
     limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) {
         const DWORD code = GetLastError();
         CloseHandle(job);
-        return fail(tr("Could not configure a job object (error %1)").arg(code));
+        return failWithCode("Could not configure a job object", code);
     }
     HANDLE handle = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, FALSE, static_cast<DWORD>(processId));
     if (!handle) {
         const DWORD code = GetLastError();
         CloseHandle(job);
-        return fail(tr("Could not open the process (error %1)").arg(code));
+        return failWithCode("Could not open the process", code);
     }
     const bool assigned = AssignProcessToJobObject(job, handle);
     const DWORD assignError = assigned ? 0 : GetLastError();
     CloseHandle(handle);
     if (!assigned) {
         CloseHandle(job);
-        return fail(tr("Could not assign the process to a job object (error %1)").arg(assignError));
+        return failWithCode("Could not assign the process to a job object", assignError);
     }
     m_job = job;
-    // Qt gives no handle to the process's main thread, so the process is resumed through its threads. A
-    // process created suspended has the one, still suspended.
+    // The process was created suspended: it has one thread, which is resumed now that the job holds it.
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-    if (snapshot == INVALID_HANDLE_VALUE) return fail(tr("Could not list the process's threads (error %1)").arg(GetLastError()));
+    if (snapshot == INVALID_HANDLE_VALUE) return failWithCode("Could not list the process's threads", GetLastError());
     THREADENTRY32 entry{};
     entry.dwSize = sizeof(entry);
     bool resumed = false;
@@ -146,10 +123,9 @@ bool ProcessTree::attach(const QProcess &process, QString *error)
         CloseHandle(thread);
     }
     CloseHandle(snapshot);
-    if (!resumed) return fail(tr("Could not resume the process"));
-    return true;
+    return resumed || fail("Could not resume the process");
 #else
-    // The child made itself the leader of a group of its own before executing: its group is its identifier.
+    // The child leads a group of its own: its group is its identifier.
     m_group = processId;
     return true;
 #endif
@@ -157,37 +133,36 @@ bool ProcessTree::attach(const QProcess &process, QString *error)
 
 bool ProcessTree::isRunning() const
 {
-#ifdef Q_OS_WIN
+#ifdef _WIN32
     if (!m_job) return false;
     JOBOBJECT_BASIC_ACCOUNTING_INFORMATION information{};
-    if (!QueryInformationJobObject(static_cast<HANDLE>(m_job), JobObjectBasicAccountingInformation, &information,
-                                   sizeof(information), nullptr))
-        return true;
-    return information.ActiveProcesses > 0;
+    return !QueryInformationJobObject(static_cast<HANDLE>(m_job), JobObjectBasicAccountingInformation, &information,
+                                      sizeof(information), nullptr)
+        || information.ActiveProcesses > 0;
 #else
     if (m_group <= 0) return false;
     const bool exists = ::kill(-static_cast<pid_t>(m_group), 0) == 0 || errno == EPERM;
-#ifdef Q_OS_LINUX
-    return exists && groupHasLiveProcess(static_cast<pid_t>(m_group));
+#ifdef __linux__
+    return exists && groupHasLiveProcess(m_group);
 #else
     return exists;
 #endif
 #endif
 }
 
-void ProcessTree::stop()
+void ProcessTree::stop(std::function<void()> ended)
 {
     if (m_stopping) return;
     m_stopping = true;
-    m_stopClock.start();
+    m_ended = std::move(ended);
+    m_stopTime = std::chrono::steady_clock::now();
     terminate(false);
-    m_poll.start();
+    m_poll.start(0ms, [this] { poll(); });
 }
 
-void ProcessTree::terminate(bool force)
+void ProcessTree::terminate([[maybe_unused]] bool force)
 {
-#ifdef Q_OS_WIN
-    Q_UNUSED(force)
+#ifdef _WIN32
     if (m_job) TerminateJobObject(static_cast<HANDLE>(m_job), 1);
 #else
     // An empty group is left alone: its number may be another group's by now.
@@ -197,22 +172,20 @@ void ProcessTree::terminate(bool force)
 
 void ProcessTree::poll()
 {
-    if (!isRunning()) {
-        m_poll.stop();
-#ifndef Q_OS_WIN
-        m_group = 0;
-#endif
-        emit ended();
+    const auto elapsed = std::chrono::steady_clock::now() - m_stopTime;
+    const bool running = isRunning();
+    if (running && elapsed < GiveUp) {
+        if (!m_forced && elapsed >= TerminateGrace) {
+            m_forced = true;
+            terminate(true);
+        }
+        m_poll.start(PollInterval, [this] { poll(); });
         return;
     }
-    const qint64 elapsed = m_stopClock.elapsed();
-    if (!m_forced && elapsed >= TerminateGraceMs) {
-        m_forced = true;
-        terminate(true);
-    }
-    if (elapsed >= GiveUpMs) {
-        qWarning().noquote() << QStringLiteral("[Nukleus] A process of a stopped tool run did not end after %1 s.").arg(GiveUpMs / 1000);
-        m_poll.stop();
-        emit ended();
-    }
+    if (running) logWarning("[Nukleus] A process of a stopped tool run did not end after 30 s.");
+#ifndef _WIN32
+    m_group = 0;
+#endif
+    if (m_ended) std::exchange(m_ended, {})();
 }
+} // namespace nukleus

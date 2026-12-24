@@ -1,194 +1,216 @@
 #pragma once
 
-#include <nukleus/ModelRouting.h>
-#include <nukleus/ServiceProtocol.h>
-
 #include "FfmpegRunner.h"
+#include "LlamaCompletionRunner.h"
 #include "LlamaServerRunner.h"
 #include "LoraTrainerRunner.h"
+#include "ModelCatalog.h"
 #include "SdCliRunner.h"
+#include "WebSocketServer.h"
 
-#include <QElapsedTimer>
-#include <QHostAddress>
-#include <QObject>
-#include <QPointer>
-#include <QQueue>
-#include <QProcess>
-#include <QTimer>
-#include <QTemporaryDir>
+#include <nukleus/protocol/ModelRouting.h>
+#include <nukleus/protocol/Progress.h>
 
+#include <boost/asio/ip/address.hpp>
+
+#include <chrono>
+#include <deque>
+#include <map>
 #include <memory>
+#include <optional>
+#include <string>
+#include <thread>
 #include <vector>
 
-class ModelCatalog;
-class QThread;
-class QWebSocket;
-class QWebSocketServer;
-class SdCliRunner;
-struct SdCliGenerationResult;
-struct SdCliUpscaleResult;
-
+namespace nukleus
+{
 // NUKLEUS_LLAMA_SERVER_IDLE_SECONDS overrides the ten-minute idle period before llama-server unloads.
-inline int defaultLlamaServerIdleMs()
-{
-    bool ok = false;
-    const int seconds = qEnvironmentVariableIntValue("NUKLEUS_LLAMA_SERVER_IDLE_SECONDS", &ok);
-    return ok && seconds > 0 ? seconds * 1000 : 10 * 60 * 1000;
-}
+std::chrono::milliseconds defaultLlamaServerIdle();
 
-struct NukleusConfiguration
+struct DaemonConfiguration
 {
-    QHostAddress listenAddress = QHostAddress::LocalHost;
-    quint16 port = Nukleus::Protocol::DefaultPort;
-    QString token;
-    qint64 maximumImageBytes = 64LL * 1024 * 1024;
-    QString modelRootPath;
-    // With modelRootPath, selects the split layout: catalogue JSON files here, weights under modelRootPath/<category>/.
-    QString catalogRootPath;
+    boost::asio::ip::address listenAddress = boost::asio::ip::address_v4::loopback();
+    std::uint16_t port = DefaultPort;
+    std::string token;
+    std::uint64_t maximumImageBytes = 64ULL * 1024 * 1024;
+    files::Path modelsPath;
+    // With modelsPath, selects the split layout: catalogue JSON files here, weights under modelsPath/<category>/.
+    files::Path catalogPath;
     // sd-cli is looked up on PATH unless NUKLEUS_SD_CLI names it; an empty value falls back to PATH.
-    QString sdCli = qEnvironmentVariable("NUKLEUS_SD_CLI", "sd-cli");
-    QString llamaCompletion = qEnvironmentVariable("NUKLEUS_LLAMA_COMPLETION", "llama-completion");
-    int promptEnhancementTimeoutMs = 10 * 60 * 1000; // Also bounds each text.chat turn, model loading included.
-    QString llamaServer = qEnvironmentVariable("NUKLEUS_LLAMA_SERVER", "llama-server");
-    int llamaServerIdleMs = defaultLlamaServerIdleMs();
+    std::string sdCli = environmentValue("NUKLEUS_SD_CLI", "sd-cli");
+    std::string llamaCompletion = environmentValue("NUKLEUS_LLAMA_COMPLETION", "llama-completion");
+    std::string llamaServer = environmentValue("NUKLEUS_LLAMA_SERVER", "llama-server");
+    std::chrono::milliseconds llamaServerIdle = defaultLlamaServerIdle();
+    // Bounds each prompt.enhance and text.chat turn, model loading included.
+    std::chrono::milliseconds replyTimeout = std::chrono::minutes(10);
     // Optional post-processing tool of video jobs (ping-pong loops); its features are offered only when it runs.
-    QString ffmpeg = qEnvironmentVariable("NUKLEUS_FFMPEG", "ffmpeg");
+    std::string ffmpeg = environmentValue("NUKLEUS_FFMPEG", "ffmpeg");
     // The kohya-ss/sd-scripts directory that trains LoRAs (lora.train): it holds sdxl_train_network.py and the
     // Python environment in venv. The operation is offered only when it runs; there is no default.
-    QString loraTrainer = qEnvironmentVariable("NUKLEUS_LORA_TRAINER");
+    std::string loraTrainer = environmentValue("NUKLEUS_LORA_TRAINER");
 };
 
-class NukleusDaemon final : public QObject
+// The service: its clients, its models and one queue of jobs, of which a single one runs at a time. Everything
+// happens on the event loop's thread. Destroy it once the event loop has stopped.
+//
+// Its functions are spread over NukleusDaemon.cpp (connections, queue), ModelRequests.cpp, ImageJobs.cpp,
+// ChatJobs.cpp, AnimationJobs.cpp and TrainingJobs.cpp.
+class NukleusDaemon
 {
-    Q_OBJECT
-
 public:
-    explicit NukleusDaemon(NukleusConfiguration configuration, QObject *parent = nullptr);
-    ~NukleusDaemon() override;
-    bool start(QString *errorMessage = nullptr);
-    quint16 serverPort() const;
+    NukleusDaemon(boost::asio::io_context &context, DaemonConfiguration configuration);
+    ~NukleusDaemon();
+    NukleusDaemon(const NukleusDaemon &) = delete;
+    NukleusDaemon &operator=(const NukleusDaemon &) = delete;
+
+    bool start(std::string *error);
 
 private:
     enum class Operation { Generate, Upscale, Edit, PromptEnhance, TextChat, TextChatLoad, TextChatUnload, Animate, TrainLora };
-    // An image.animate job's sd-cli run, resolved at submission; the uploads and output complete its arguments.
-    struct AnimationPlan
+    // Why a request is refused, as its client reads it.
+    struct Refusal
     {
-        QStringList arguments;
-        QStringList files; // Model files the job reads, protected from deletion while it is pending.
-        std::optional<int> totalSteps;
-        bool twoPasses = false; // A high-noise pass runs before the low-noise one.
-        QString container; // What the client asked for, and the returned file's.
-        QString sdContainer; // What sd-cli writes: the same, except AVI for mp4, which ffmpeg encodes.
-        int frames = 0;
-        int fps = 0;
-        std::optional<int> compressionQuality; // Also the quality of ffmpeg's encode.
-        bool pingPong = false; // ffmpeg turns sd-cli's video into a forward-then-backward loop.
-        // ffmpeg writes the returned file, so sd-cli's saving and completion are not the job's.
-        bool postProcessed() const { return pingPong || container == QStringLiteral("mp4"); }
+        std::string code;
+        std::string message;
     };
-    // A routed generation's submitted prompts, returned without preset prefixes.
-    struct RoutedPrompts
-    {
-        QString prompt;
-        QString negativePrompt;
-    };
-    // A lora.train job's folder on disk (ServicePaths::trainingPath()), removed with the last holder.
+    using Check = std::optional<Refusal>; // Nothing when the request passes.
+    struct AnimationPlan;
     struct TrainingFolder;
-    // A lora.train job, resolved at submission; the uploads and the trainer's output complete it.
-    struct TrainingPlan
-    {
-        QString outputName;
-        QString baseModelPath;
-        QStringList captions;
-        QStringList imageFiles; // Uploaded images, as file names under the folder's dataset directory.
-        QJsonObject settings; // Every setting of the request, defaults and the chosen seed included.
-        std::shared_ptr<TrainingFolder> folder;
-    };
-    struct Submission;
+    struct TrainingPlan;
     struct Job;
+    using JobPtr = std::shared_ptr<Job>;
+
+    static std::string_view operationName(Operation operation);
+    static std::optional<Operation> operationFromName(std::string_view name);
 
     void initializeBackend();
-    void acceptConnection(QWebSocketServer *server);
-    void disconnectClient(QWebSocket *socket);
-    void processTextMessage(QWebSocket *socket, const QString &message);
-    void processBinaryMessage(QWebSocket *socket, const QByteArray &data);
-    void submit(QWebSocket *socket, const QJsonObject &message);
-    void listModels(QWebSocket *socket) const;
-    void installModel(QWebSocket *socket, const QJsonObject &message);
-    void configureModel(QWebSocket *socket, const QJsonObject &message);
-    void configureModelStyles(QWebSocket *socket, const QJsonObject &message);
-    void modelRouting(QWebSocket *socket, const QJsonObject &message);
-    void cancelInstall(QWebSocket *socket, const QJsonObject &message);
-    void deleteModel(QWebSocket *socket, const QJsonObject &message);
-    void deleteCompanion(QWebSocket* socket, const QJsonObject& message);
-    void enqueue(std::shared_ptr<Job> job);
+    // Clients.
+    void receiveText(const ClientPtr &client, const std::string &bytes);
+    void receiveBinary(const ClientPtr &client, std::string bytes);
+    void disconnected(const ClientPtr &client);
+    void authenticate(const ClientPtr &client, const Json &message);
+    bool isAuthenticated(const ClientPtr &client) const;
+    void sendCapabilities(const ClientPtr &client) const;
+    static void send(const ClientPtr &client, const Json &message);
+    // context names what the error is about: a jobId, an installId, a model id...
+    static void sendError(const ClientPtr &client, std::string_view code, std::string_view message, Json context = Json::object());
+    static void sendJobError(const Job &job, std::string_view code, std::string_view message);
+    static void sendProgress(const Job &job, const Progress &progress);
+    // Sends to every authenticated client but one.
+    void broadcast(const Json &message, const ClientPtr &except = {}) const;
+
+    // Models (ModelRequests.cpp).
+    ModelCatalog::Events catalogEvents();
+    void listModels(const ClientPtr &client) const;
+    void installModel(const ClientPtr &client, const Json &message);
+    Check prepareInstall(const ClientPtr &client, const Json &message, ModelInstallRequest &request) const;
+    void configureModel(const ClientPtr &client, const Json &message);
+    void configureModelStyles(const ClientPtr &client, const Json &message);
+    void modelRouting(const ClientPtr &client, const Json &message);
+    void cancelInstall(const ClientPtr &client, const Json &message);
+    void deleteModel(const ClientPtr &client, const Json &message);
+    void deleteCompanion(const ClientPtr &client, const Json &message);
+    bool modelInUse(const std::string &path) const;
+
+    // The queue.
+    void submit(const ClientPtr &client, const Json &message);
+    void requestUpload(const JobPtr &job, std::string_view role, std::optional<int> index = {});
+    void rejectUpload(const Job &job, std::string_view code, std::string_view message);
+    bool queueIsFull() const;
+    void enqueue(const JobPtr &job);
     void startNextJob();
     void runActiveJob();
-    bool startLlm(const QString &modelPath, const QJsonObject &parameters, const QString &system, const QString &input,
-                  bool penalizeRepeats = true, const QStringList &extraArguments = {});
-    void cancelJobsFor(QWebSocket *socket);
-    void broadcastQueuePositions();
-    void handleGenerationFinished(const SdCliGenerationResult &result);
-    void handleUpscaleFinished(const SdCliUpscaleResult &result);
-    bool isPromptEnhancementReady() const;
-    // The MMPROJ companion's file for an LLM's assignment, or empty without a usable one.
-    QString visionProjectorPath(const QString &mmprojModelId) const;
-    void submitPromptEnhancement(QWebSocket* socket, const QJsonObject& message);
+    // Ends the active job after its last message, and starts the next one.
+    void finishJob();
+    // The same for a job that could not start: the queue positions follow the start of the next one.
+    void abandonStart(std::string_view code, std::string_view message);
+    void cancelJobsOf(const ClientPtr &client);
+    void broadcastQueuePositions() const;
+    bool knowsJob(std::string_view id) const;
+    std::int64_t activeJobMilliseconds() const;
+
+    // Images (ImageJobs.cpp).
+    Check prepareImage(Job &job) const;
+    Check routeByQuality(Json &options, bool edit, std::optional<EditingQuality> &quality) const;
+    Check routeByPreset(Json &options, bool generate, std::optional<GenerationPreset> &preset) const;
+    Check attachControlNet(Job &job) const;
+    Check attachLoras(Job &job) const;
+    Check attachModelFiles(Job &job, const ModelInfo &model) const;
+    Check checkImageUpload(const Job &job, const std::string &bytes) const;
+    std::string nextUploadRole(const Job &job) const;
+    bool storeUploads(Job &job) const;
+    void startImage();
+    void startUpscale();
+    void handleSdCliFinished(const SdCliResult &result);
+    void sendImage(const Job &job, const SdCliResult &result) const;
+    // The end of an error message: the command and what the tool printed.
+    static std::string diagnosis(const std::string &command, std::string_view errorTitle, const std::string &standardError);
+
+    // Text (ChatJobs.cpp).
+    void submitPromptEnhancement(const JobPtr &job, const Json &message);
+    Check preparePromptEnhancement(Job &job, const Json &message) const;
+    void submitTextChat(const JobPtr &job, const Json &message);
+    Check prepareTextChat(Job &job, const Json &message) const;
+    void submitTextChatUnload(const JobPtr &job, const Json &message);
     void startPromptEnhancement();
-    QStringList readyTextChatEngines() const;
-    QStringList builtInChatTemplates(const QString &executable) const;
-    void submitTextChat(QWebSocket* socket, const QJsonObject& message, Operation operation);
-    void submitTextChatUnload(QWebSocket* socket, const QJsonObject& message);
-    void submitAnimation(QWebSocket *socket, const QJsonObject &message);
-    void submitLoraTraining(QWebSocket *socket, const QJsonObject &message);
-    bool trainingNameReserved(const QString &outputName) const;
-    void receiveTrainingImage(QWebSocket *socket, const std::shared_ptr<Submission> &submission, const QByteArray &data);
-    void startLoraTraining();
-    void handleLoraTrainerFinished(const LoraTrainerResult &result);
-    void installTrainedLora(const std::shared_ptr<Job> &job);
-    // Removes the job's folder and, with a code, sends the failure; then starts the next job.
-    void endLoraTraining(const std::shared_ptr<Job> &job, const QString &errorCode = {}, const QString &errorMessage = {});
+    void startTextChat();
+    bool startCompletion(const std::string &input, const StringList &extraArguments = {});
+    void handleCompletionFinished(const LlamaCompletionResult &result);
+    void handleServerFinished(const LlamaServerReply &reply);
+    void sendChatResult(const std::string &text, Json result) const;
+    StringList chatEngines() const;
+    StringList builtInChatTemplates(const std::string &executable) const;
+    // The MMPROJ companion's file for an LLM's assignment, or empty without a usable one.
+    std::string visionProjector(const std::string &mmprojModelId) const;
+    static bool usesLlamaServer(const Job &job);
+
+    // Video (AnimationJobs.cpp).
+    void submitAnimation(const JobPtr &job, const Json &message);
+    Check prepareAnimation(Job &job, const Json &message) const;
+    void planAnimation(Job &job, const ModelInfo &model, const Json &effective, const Json &loraWeights, const std::string &vae,
+                       const std::string &textEncoder) const;
+    void startAnimation();
     // Returns sd-cli's video, or starts its post-processing and returns false while it runs.
-    bool finishAnimation(Job &job, const SdCliGenerationResult &result);
-    void sendAnimationVideo(const Job &job, const QString &path, int frames);
+    bool finishAnimation(const SdCliResult &result);
+    void sendAnimationVideo(const Job &job, const std::string &path, int frames) const;
     void handleFfmpegFinished(const FfmpegResult &result);
-    void sendProgress(const Job &job, const Nukleus::GenerationProgress &progress) const;
-    // sd-cli's --help, read once per executable; nullopt when it cannot be read.
+    // sd-cli's --help, read once; nothing when it cannot be read.
     std::optional<SdCliHelp> sdCliHelp() const;
     // Checks the names of animation options listed by sd-cli's --help (samplers, schedulers, ...).
-    bool validAnimationNames(const QJsonObject &parameters, QString *error) const;
-    void startTextChat();
-    void handleLlmFinished(int exitCode, QProcess::ExitStatus status);
-    void handleLlamaServerFinished(const LlamaServerReply &reply);
-    void sendChatResult(const Job &job, const QString &text, QJsonObject result);
-    bool usesLlamaServer(const Job &job) const;
-    void sendCapabilities(QWebSocket *socket) const;
-    void send(QWebSocket *socket, QJsonObject object) const;
-    void sendError(QWebSocket *socket, const QString &code, const QString &message, const QString &jobId = {}) const;
-    bool isImageReady() const;
-    bool modelInUse(const QString &path) const;
-    std::shared_ptr<Job> jobForId(const QString &id) const;
+    bool validAnimationNames(const Json &parameters, std::string *error) const;
 
-    NukleusConfiguration m_configuration;
-    std::vector<std::unique_ptr<QWebSocketServer>> m_servers;
-    std::unique_ptr<ModelCatalog> m_models;
-    std::unique_ptr<SdCliRunner> m_sdRunner;
-    QHash<QWebSocket *, bool> m_authenticatedClients;
-    QHash<QWebSocket *, std::shared_ptr<Submission>> m_pendingUploads;
-    QHash<QString, QPointer<QWebSocket>> m_installClients;
-    QQueue<std::shared_ptr<Job>> m_queue;
-    std::shared_ptr<Job> m_activeJob;
-    QProcess m_promptProcess;
-    QTimer m_promptTimeout;
-    QByteArray m_promptOutput;
-    QByteArray m_promptError;
-    bool m_promptTimedOut = false;
-    bool m_promptOutputExceeded = false;
-    std::unique_ptr<LlamaServerRunner> m_llamaServer;
-    std::unique_ptr<FfmpegRunner> m_ffmpeg;
+    // LoRA training (TrainingJobs.cpp).
+    void submitTraining(const JobPtr &job, const Json &message);
+    Check prepareTraining(Job &job, const Json &message) const;
+    bool trainingNameReserved(const std::string &outputName) const;
+    void receiveTrainingImage(const JobPtr &job, const std::string &bytes);
+    void startTraining();
+    Check writeTrainingFiles(const TrainingPlan &plan) const;
+    StringList trainingArguments(const TrainingPlan &plan) const;
+    void handleTrainerFinished(const LoraTrainerResult &result);
+    void installTrainedLora();
+    void finishTrainedLora(const std::string &outputName, const files::Path &staging, bool copied);
+    // Removes the job's folder and, with a code, sends the failure; then starts the next job.
+    void endTraining(std::string_view errorCode = {}, std::string_view errorMessage = {});
+
+    boost::asio::io_context &m_context;
+    DaemonConfiguration m_configuration;
+    std::vector<ClientPtr> m_clients; // The authenticated ones.
+    std::map<ClientPtr, JobPtr> m_uploads; // Jobs waiting for their images.
+    std::map<std::string, ClientPtr, std::less<>> m_installClients;
+    std::deque<JobPtr> m_queue;
+    JobPtr m_activeJob;
+    std::chrono::steady_clock::time_point m_activeJobStart;
+    ModelCatalog m_models;
+    LlamaServerRunner m_llamaServer;
+    LlamaCompletionRunner m_llamaCompletion;
+    FfmpegRunner m_ffmpeg;
+    std::unique_ptr<SdCliRunner> m_sdRunner;        // Set only when sd-cli was found.
     std::unique_ptr<LoraTrainerRunner> m_loraTrainer; // Set only when the trainer is ready.
-    std::unique_ptr<QThread> m_copyThread; // Copies a trained file into the companion directory.
-    QElapsedTimer m_activeJobClock;
-    mutable QHash<QString, QStringList> m_chatTemplates; // Built-in chat template names per llama.cpp executable.
+    std::thread m_copy; // Copies a trained file into the companion directory.
+    mutable std::map<std::string, StringList, std::less<>> m_chatTemplates; // Built-in names per llama.cpp executable.
     mutable std::optional<SdCliHelp> m_sdCliHelp;
+    std::shared_ptr<const ClientEvents> m_clientEvents;
+    std::vector<std::unique_ptr<WebSocketServer>> m_servers;
 };
+} // namespace nukleus

@@ -1,266 +1,157 @@
 #include "LoraTrainerRunner.h"
 
-#include "ProcessTree.h"
+#include "Log.h"
 
-#include <QDebug>
-#include <QDir>
-#include <QFileInfo>
-#include <QProcess>
-#include <QRegularExpression>
+#include <nukleus/protocol/Text.h>
 
 #include <algorithm>
+#include <utility>
 
+namespace nukleus
+{
 namespace
 {
-constexpr int ErrorTailCharacters = 16384;
-constexpr int VersionTimeoutMs = 15000;
-// Percentages of a training job: the stages before it take 0-4, the steps 5-95, and saving and completion
-// the rest.
+constexpr std::size_t ErrorTailBytes = 16384;
+constexpr auto VersionTimeout = std::chrono::seconds(15);
+// Percentages of a training job: the stages before it take 0-4, the steps 5-95, and saving and completion the
+// rest.
 constexpr int FirstStepPercentage = 5;
 constexpr int StepPercentageSpan = 90;
+} // namespace
 
-QString quoted(const QString &argument)
+LoraTrainerRunner::LoraTrainerRunner(boost::asio::io_context &context, files::Path trainerDirectory, Events events)
+    : m_context(context), m_directory(std::move(trainerDirectory)), m_events(std::move(events))
 {
-    QString text = argument;
-    text.replace(QLatin1Char('\''), QStringLiteral("'\\''"));
-    return QLatin1Char('\'') + text + QLatin1Char('\'');
 }
 
-// tqdm's bar of sd-scripts' training loop: "steps:   8%|▊         | 120/1500 [01:23<15:00,  1.5it/s, ...]".
-// Other bars (caching latents, ...) carry no "steps:" description.
-const QRegularExpression &stepsBar()
+files::Path LoraTrainerRunner::pythonPath() const
 {
-    static const QRegularExpression expression(QStringLiteral("^\\s*steps:\\s*\\d+%\\|[^|]*\\|\\s*(\\d+)/(\\d+)"));
-    return expression;
-}
-}
-
-LoraTrainerRunner::LoraTrainerRunner(QString trainerDirectory, QObject *parent)
-    : QObject(parent)
-    , m_directory(std::move(trainerDirectory))
-{
-    qRegisterMetaType<LoraTrainerResult>();
-    qRegisterMetaType<Nukleus::GenerationProgress>();
-}
-
-LoraTrainerRunner::~LoraTrainerRunner()
-{
-    if (m_process) {
-        m_process->disconnect(this);
-        if (m_process->state() != QProcess::NotRunning) {
-            m_process->kill();
-            m_process->waitForFinished(3000);
-        }
-    }
-    // The tree kills whatever remains of the run when it is destroyed.
-    delete m_tree;
-    m_tree = nullptr;
-}
-
-QString LoraTrainerRunner::directory() const
-{
-    return m_directory;
-}
-
-QString LoraTrainerRunner::scriptPath() const
-{
-    return QDir(m_directory).filePath(QStringLiteral("sdxl_train_network.py"));
-}
-
-QString LoraTrainerRunner::pythonPath() const
-{
-#ifdef Q_OS_WIN
-    return QDir(m_directory).filePath(QStringLiteral("venv/Scripts/python.exe"));
+#ifdef _WIN32
+    return m_directory / "venv/Scripts/python.exe";
 #else
-    return QDir(m_directory).filePath(QStringLiteral("venv/bin/python"));
+    return m_directory / "venv/bin/python";
 #endif
 }
 
 bool LoraTrainerRunner::isReady() const
 {
-    if (m_directory.isEmpty() || !QFileInfo(scriptPath()).isFile() || !QFileInfo(pythonPath()).isFile()) return false;
-    QProcess version;
-    version.setProgram(pythonPath());
-    version.setArguments({QStringLiteral("--version")});
-    version.setStandardInputFile(QProcess::nullDevice());
-    version.setStandardOutputFile(QProcess::nullDevice());
-    version.setStandardErrorFile(QProcess::nullDevice());
-    version.start();
-    if (!version.waitForFinished(VersionTimeoutMs)) {
-        version.kill();
-        version.waitForFinished(3000);
-        return false;
-    }
-    return version.exitStatus() == QProcess::NormalExit && version.exitCode() == 0;
+    if (m_directory.empty() || !files::isFile(scriptPath()) || !files::isFile(pythonPath())) return false;
+    const auto version = runAndWait({pythonPath(), {"--version"}}, VersionTimeout);
+    return version && version->exit.succeeded();
 }
 
-QString LoraTrainerRunner::commandLine(const QStringList &arguments) const
+StringList LoraTrainerRunner::scriptArguments(const StringList &arguments) const
 {
-    QStringList parts{quoted(pythonPath()), quoted(scriptPath())};
-    for (const QString &argument : arguments) parts.append(quoted(argument));
-    return parts.join(QLatin1Char(' '));
+    StringList all{files::toUtf8(scriptPath())};
+    all.insert(all.end(), arguments.begin(), arguments.end());
+    return all;
 }
 
-bool LoraTrainerRunner::isRunning() const
+std::string LoraTrainerRunner::commandLine(const StringList &arguments) const
 {
-    return m_running;
+    return quotedCommandLine(pythonPath(), scriptArguments(arguments));
 }
 
-bool LoraTrainerRunner::run(const QStringList &arguments, const QString &workingDirectory,
-                            const QProcessEnvironment &environment, int totalSteps)
+bool LoraTrainerRunner::run(const StringList &arguments, const files::Path &workingDirectory,
+                            const std::map<std::string, std::string> &environment, int totalSteps)
 {
-    if (m_running) return false;
-    m_arguments = arguments;
+    if (m_process) return false;
+    m_command = commandLine(arguments);
     m_totalSteps = std::max(totalSteps, 1);
     m_lastStep = -1;
-    m_percentage = 0;
     m_canceled = false;
+    m_attachFailed = false;
     m_processDone = false;
     m_treeEnded = false;
-    m_reported = false;
-    m_attachFailed = false;
-    m_exitCode = -1;
-    m_normalExit = false;
-    m_pendingOutput.clear();
-    m_pendingError.clear();
+    m_exit = {};
+    m_outputLines.clear();
+    m_errorLines.clear();
     m_standardError.clear();
+    logInfo("[Nukleus][lora-trainer] Starting LoRA training");
+    logInfo("[Nukleus][lora-trainer] Working directory: " + files::toUtf8(workingDirectory));
+    logInfo("[Nukleus][lora-trainer] Command:\n" + m_command);
 
-    m_process = new QProcess(this);
-    m_tree = new ProcessTree(this);
-    m_process->setProgram(pythonPath());
-    m_process->setArguments(QStringList{scriptPath()} + arguments);
-    m_process->setWorkingDirectory(workingDirectory);
-    m_process->setProcessEnvironment(environment);
-    m_process->setProcessChannelMode(QProcess::SeparateChannels);
-    m_process->setStandardInputFile(QProcess::nullDevice());
-    m_tree->prepare(*m_process);
-
-    connect(m_process, &QProcess::started, this, [this] {
-        QString error;
-        if (!m_tree->attach(*m_process, &error)) {
-            m_attachFailed = true;
-            m_standardError += error + QLatin1Char('\n');
-            qWarning().noquote() << QStringLiteral("[Nukleus][lora-trainer] %1").arg(error);
-            m_process->kill();
-            return;
-        }
-        if (m_canceled) {
-            m_process->kill();
-            m_tree->stop();
-        }
-    });
-    connect(m_process, &QProcess::readyReadStandardOutput, this, [this] { readOutput(false); });
-    connect(m_process, &QProcess::readyReadStandardError, this, [this] { readOutput(true); });
-    connect(m_process, &QProcess::finished, this, [this](int exitCode, QProcess::ExitStatus status) {
-        processFinished(exitCode, status == QProcess::NormalExit);
-    });
-    connect(m_process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
-        if (error != QProcess::FailedToStart) return;
-        m_standardError += m_process->errorString() + QLatin1Char('\n');
-        processFinished(-1, false);
-    });
-    connect(m_tree, &ProcessTree::ended, this, [this] {
-        m_treeEnded = true;
-        finishIfDone();
-    });
-
-    m_running = true;
-    qInfo().noquote() << QStringLiteral("[Nukleus][lora-trainer] Starting LoRA training");
-    qInfo().noquote() << QStringLiteral("[Nukleus][lora-trainer] Working directory: %1").arg(workingDirectory);
-    qInfo().noquote() << QStringLiteral("[Nukleus][lora-trainer] Command:\n%1").arg(commandLine(arguments));
-    m_process->start();
+    m_process = std::make_unique<ChildProcess>(m_context);
+    m_tree = std::make_unique<ProcessTree>(m_context);
+    const bool started = m_process->start({pythonPath(), scriptArguments(arguments), workingDirectory, environment},
+        [this](std::string_view bytes, bool standardError) { readOutput(bytes, standardError); },
+        [this](const ProcessExit &exit) { processFinished(exit); }, true);
+    if (std::string error; started && !m_tree->attach(*m_process, &error)) {
+        m_attachFailed = true;
+        m_standardError += error + '\n';
+        logWarning("[Nukleus][lora-trainer] " + error);
+        m_process->kill();
+    }
     return true;
 }
 
 void LoraTrainerRunner::cancel()
 {
-    if (!m_running || m_canceled) return;
+    if (!m_process || m_canceled) return;
     m_canceled = true;
-    if (m_process && m_process->state() == QProcess::Starting) m_process->kill();
-    if (m_tree) m_tree->stop();
+    m_tree->stop([this] {
+        m_treeEnded = true;
+        finish();
+    });
 }
 
-void LoraTrainerRunner::processFinished(int exitCode, bool normalExit)
+void LoraTrainerRunner::processFinished(const ProcessExit &exit)
 {
-    if (!m_running || m_processDone) return;
-    readOutput(false);
-    readOutput(true);
     // The last, unterminated line of each stream.
-    if (!m_pendingOutput.isEmpty()) processLine(m_pendingOutput, false);
-    if (!m_pendingError.isEmpty()) processLine(m_pendingError, true);
-    m_pendingOutput.clear();
-    m_pendingError.clear();
+    if (const auto rest = m_outputLines.takeRest(); !rest.empty()) processLine(rest, false);
+    if (const auto rest = m_errorLines.takeRest(); !rest.empty()) processLine(rest, true);
+    if (!exit.startError.empty()) m_standardError += exit.startError + '\n';
+    m_exit = exit;
     m_processDone = true;
-    m_exitCode = exitCode;
-    m_normalExit = normalExit;
-    // The trainer's children are stopped at every end of a run, not only on cancellation: none may still
-    // hold the GPU when the next job starts.
-    m_tree->stop();
-    finishIfDone();
+    // The trainer's children are stopped at every end of a run, not only on cancellation: none may still hold the
+    // GPU when the next job starts. Does nothing when a cancellation is already stopping them.
+    m_tree->stop([this] {
+        m_treeEnded = true;
+        finish();
+    });
+    finish();
 }
 
-void LoraTrainerRunner::finishIfDone()
+void LoraTrainerRunner::finish()
 {
-    if (!m_running || m_reported || !m_processDone || !m_treeEnded) return;
-    m_reported = true;
-    m_running = false;
+    if (!m_processDone || !m_treeEnded) return;
     LoraTrainerResult result;
     result.canceled = m_canceled;
-    result.exitCode = m_exitCode;
-    result.succeeded = m_normalExit && m_exitCode == 0 && !m_canceled && !m_attachFailed;
-    result.command = commandLine(m_arguments);
-    result.standardError = m_standardError;
-    qInfo().noquote() << QStringLiteral("[Nukleus][lora-trainer] Finished (exit code %1%2)")
-                             .arg(m_exitCode).arg(m_canceled ? QStringLiteral(", canceled") : QString());
-    m_process->disconnect(this);
-    m_process->deleteLater();
-    m_tree->disconnect(this);
-    m_tree->deleteLater();
-    m_process = nullptr;
-    m_tree = nullptr;
-    emit finished(result);
+    result.exitCode = m_exit.code;
+    result.succeeded = m_exit.succeeded() && !m_canceled && !m_attachFailed;
+    result.command = std::move(m_command);
+    result.standardError = std::move(m_standardError);
+    logInfo("[Nukleus][lora-trainer] Finished (exit code " + std::to_string(result.exitCode)
+            + (result.canceled ? ", canceled)" : ")"));
+    m_tree.reset();
+    m_process.reset();
+    // The handler may start the next run.
+    m_events.finished(result);
 }
 
-void LoraTrainerRunner::readOutput(bool standardError)
+void LoraTrainerRunner::readOutput(std::string_view bytes, bool standardError)
 {
-    if (!m_process) return;
-    const QByteArray data = standardError ? m_process->readAllStandardError() : m_process->readAllStandardOutput();
-    if (data.isEmpty()) return;
-    QString &pending = standardError ? m_pendingError : m_pendingOutput;
-    pending.append(QString::fromUtf8(data));
-    static const QRegularExpression lineEnd(QStringLiteral("[\\r\\n]"));
-    for (;;) {
-        const qsizetype end = pending.indexOf(lineEnd);
-        if (end < 0) break;
-        const QString line = pending.left(end);
-        pending.remove(0, end + 1);
-        if (!line.isEmpty()) processLine(line, standardError);
-    }
-    // A progress bar is redrawn in place and ends with no terminator until it completes: read it now.
-    if (!pending.isEmpty()) {
-        const auto match = stepsBar().match(pending);
-        if (match.hasMatch()) processLine(pending, standardError);
-    }
+    (standardError ? m_errorLines : m_outputLines).append(bytes,
+        [this, standardError](const std::string &line) { processLine(line, standardError); },
+        // A progress bar is redrawn in place and ends with no terminator until it completes: read it now.
+        [this](const std::string &partial) { if (const auto step = findTrainingStep(partial)) reportStep(*step); });
 }
 
-void LoraTrainerRunner::processLine(const QString &line, bool standardError)
+void LoraTrainerRunner::processLine(const std::string &line, bool standardError)
 {
-    const auto match = stepsBar().match(line);
-    if (match.hasMatch()) {
-        // The percentage never decreases: a step is reported once, and only when it moves forward.
-        const int step = std::clamp(match.captured(1).toInt(), 0, m_totalSteps);
-        if (step <= m_lastStep) return;
-        m_lastStep = step;
-        m_percentage = std::max(m_percentage, FirstStepPercentage + step * StepPercentageSpan / m_totalSteps);
-        Nukleus::GenerationProgress progress;
-        progress.stage = Nukleus::GenerationProgressStage::Training;
-        progress.currentStep = step;
-        progress.totalSteps = m_totalSteps;
-        progress.percentage = m_percentage;
-        progress.statusText = tr("Training step %1 / %2").arg(step).arg(m_totalSteps);
-        emit progressChanged(progress);
-        return;
-    }
-    qInfo().noquote() << QStringLiteral("[lora-trainer][%1] %2").arg(standardError ? QStringLiteral("stderr") : QStringLiteral("stdout"), line);
-    if (standardError) m_standardError = (m_standardError + line + QLatin1Char('\n')).right(ErrorTailCharacters);
+    if (const auto step = findTrainingStep(line)) { reportStep(*step); return; }
+    logInfo("[lora-trainer][" + std::string(standardError ? "stderr" : "stdout") + "] " + line);
+    if (standardError) m_standardError = text::tail(m_standardError + line + '\n', ErrorTailBytes);
 }
+
+void LoraTrainerRunner::reportStep(int step)
+{
+    // A step is reported once, and only when it moves forward.
+    step = std::clamp(step, 0, m_totalSteps);
+    if (step <= m_lastStep) return;
+    m_lastStep = step;
+    const auto percentage = FirstStepPercentage + static_cast<int>(static_cast<std::int64_t>(step) * StepPercentageSpan / m_totalSteps);
+    m_events.progress({ProgressStage::Training, step, m_totalSteps, percentage,
+                       "Training step " + std::to_string(step) + " / " + std::to_string(m_totalSteps)});
+}
+} // namespace nukleus

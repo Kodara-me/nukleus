@@ -1,132 +1,78 @@
 #include "ServicePaths.h"
 
-#include <QDir>
-#include <QFile>
-#include <QFileInfo>
-#include <QObject>
-#include <QStandardPaths>
+#ifdef _WIN32
+#include <windows.h>
+#include <shlobj.h>
+#endif
 
-#include <array>
-
-QString ServicePaths::dataRoot()
+namespace nukleus::paths
 {
-    const QString dataPath = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation);
-    return dataPath.isEmpty() ? QString() : QDir(dataPath).filePath(QStringLiteral("nukleus"));
+namespace fs = std::filesystem;
+
+namespace
+{
+// Where applications keep the user's data.
+files::Path userData()
+{
+#ifdef _WIN32
+    PWSTR folder = nullptr;
+    files::Path path;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &folder))) path = folder;
+    CoTaskMemFree(folder);
+    return path;
+#else
+    // The XDG specification ignores a relative path.
+    if (const auto data = files::fromUtf8(environmentValue("XDG_DATA_HOME")); data.is_absolute()) return data;
+    const auto home = files::fromUtf8(environmentValue("HOME"));
+    return home.empty() ? files::Path() : home / ".local/share";
+#endif
 }
 
-QString ServicePaths::trainingPath()
+files::Path under(const files::Path &root, const char *name) { return root.empty() ? root : root / name; }
+
+bool fail(std::string *error, std::string message)
 {
-    const QString root = dataRoot();
-    return root.isEmpty() ? QString() : QDir(root).filePath(QStringLiteral("training"));
+    if (error) *error = std::move(message);
+    return false;
 }
 
-QString ServicePaths::trainerCachePath()
+// Moves a directory of an earlier version to its current place; true when there is none.
+bool migrate(const files::Path &legacy, const files::Path &current, std::string *error)
 {
-    const QString root = dataRoot();
-    return root.isEmpty() ? QString() : QDir(root).filePath(QStringLiteral("trainer-cache"));
+    if (!files::exists(legacy)) return true;
+    const auto from = files::toUtf8(legacy);
+    const auto to = files::toUtf8(current);
+    if (files::exists(current))
+        return fail(error, "Both " + from + " and " + to + " exist; move them manually before starting Nukleus");
+    std::error_code failure;
+    if (files::makeDirectories(current.parent_path())) fs::rename(legacy, current, failure);
+    return (!failure && files::exists(current)) || fail(error, "Could not migrate " + from + " to " + to);
 }
+} // namespace
 
-bool ServicePaths::emptyTrainingPath(QString *errorMessage)
+files::Path dataRoot() { return under(userData(), "nukleus"); }
+files::Path training() { return under(dataRoot(), "training"); }
+files::Path trainerCache() { return under(dataRoot(), "trainer-cache"); }
+files::Path models() { return under(dataRoot(), "models"); }
+
+bool emptyTraining(std::string *error)
 {
-    const QString path = trainingPath();
-    if (path.isEmpty() || !QFileInfo::exists(path)) return true;
-    const QDir directory(path);
+    const auto folder = training();
+    if (folder.empty() || !files::exists(folder)) return true;
     bool emptied = true;
-    for (const QFileInfo &entry : directory.entryInfoList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System)) {
-        const bool removed = entry.isDir() && !entry.isSymLink() ? QDir(entry.absoluteFilePath()).removeRecursively()
-                                                                 : QFile::remove(entry.absoluteFilePath());
-        if (!removed) {
-            emptied = false;
-            if (errorMessage) *errorMessage = QObject::tr("Could not remove %1").arg(entry.absoluteFilePath());
-        }
-    }
-    return emptied;
+    std::error_code failure;
+    for (auto entry = fs::directory_iterator(folder, failure); !failure && entry != fs::directory_iterator(); entry.increment(failure))
+        if (!files::removeTree(entry->path())) emptied = fail(error, "Could not remove " + files::toUtf8(entry->path()));
+    return !failure ? emptied : fail(error, "Could not read " + files::toUtf8(folder));
 }
 
-QString ServicePaths::modelsPath()
+bool ensureModelDirectories(std::string *error)
 {
-    const QString root = dataRoot();
-    return root.isEmpty() ? QString() : QDir(root).filePath(QStringLiteral("models"));
-}
-
-QString ServicePaths::upscaleModelsPath()
-{
-    const QString root = modelsPath();
-    return root.isEmpty() ? QString() : QDir(root).filePath(QStringLiteral("upscale"));
-}
-
-QString ServicePaths::chatModelsPath()
-{
-    const QString root = modelsPath();
-    return root.isEmpty() ? QString() : QDir(root).filePath(QStringLiteral("llm"));
-}
-
-QString ServicePaths::legacyModelsPath()
-{
-    const QString dataPath = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation);
-    return dataPath.isEmpty() ? QString() : QDir(dataPath).filePath(QStringLiteral("kira-canvas/models"));
-}
-
-QString ServicePaths::legacyDataRoot()
-{
-    const QString dataPath = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation);
-    return dataPath.isEmpty() ? QString() : QDir(dataPath).filePath(QStringLiteral("kira-service"));
-}
-
-bool ServicePaths::migrateLegacyDataRoot(QString *errorMessage)
-{
-    const QString legacy = legacyDataRoot();
-    const QString destination = dataRoot();
-    if (legacy.isEmpty() || destination.isEmpty()) {
-        if (errorMessage) *errorMessage = QObject::tr("Service data directory is unavailable");
-        return false;
-    }
-    if (!QFileInfo::exists(legacy)) return true;
-    if (QFileInfo::exists(destination)) {
-        if (errorMessage) *errorMessage = QObject::tr("Both %1 and %2 exist; move them manually before starting Nukleus").arg(legacy, destination);
-        return false;
-    }
-    if (!QDir().rename(legacy, destination)) {
-        if (errorMessage) *errorMessage = QObject::tr("Could not migrate %1 to %2").arg(legacy, destination);
-        return false;
-    }
+    const auto data = userData();
+    if (data.empty()) return fail(error, "Service data directory is unavailable");
+    if (!migrate(data / "kira-service", dataRoot(), error) || !migrate(data / "kira-canvas/models", models(), error)) return false;
+    for (const auto &path : {dataRoot(), models(), models() / "upscale", models() / "llm", models() / "companion"})
+        if (!files::makeDirectories(path)) return fail(error, "Could not create " + files::toUtf8(path));
     return true;
 }
-
-bool ServicePaths::migrateLegacyModels(QString *errorMessage)
-{
-    const QString legacy = legacyModelsPath();
-    const QString destination = modelsPath();
-    if (legacy.isEmpty() || destination.isEmpty()) {
-        if (errorMessage) *errorMessage = QObject::tr("Service data directory is unavailable");
-        return false;
-    }
-    if (!QFileInfo::exists(legacy)) return true;
-    if (QFileInfo::exists(destination)) {
-        if (errorMessage) *errorMessage = QObject::tr("Both legacy and service model directories exist; move them manually before starting Nukleus");
-        return false;
-    }
-    if (!QDir().mkpath(QFileInfo(destination).dir().absolutePath()) || !QDir().rename(legacy, destination)) {
-        if (errorMessage) *errorMessage = QObject::tr("Could not migrate legacy model storage");
-        return false;
-    }
-    return true;
-}
-
-bool ServicePaths::ensureModelDirectories(QString *errorMessage)
-{
-    if (!migrateLegacyDataRoot(errorMessage) || !migrateLegacyModels(errorMessage)) return false;
-    const QString root = dataRoot();
-    if (root.isEmpty()) {
-        if (errorMessage) *errorMessage = QObject::tr("Service data directory is unavailable");
-        return false;
-    }
-    const std::array<QString, 5> paths = {root, modelsPath(), upscaleModelsPath(), chatModelsPath(), QDir(modelsPath()).filePath("companion")};
-    for (const QString &path : paths) {
-        if (!QDir().mkpath(path)) {
-            if (errorMessage) *errorMessage = QObject::tr("Could not create %1").arg(path);
-            return false;
-        }
-    }
-    return true;
-}
+} // namespace nukleus::paths

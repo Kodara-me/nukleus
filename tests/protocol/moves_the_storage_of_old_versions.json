@@ -1,0 +1,8 @@
+[
+{"step":"nothing","value":{"files":["nukleus","nukleus/models","nukleus/models/companion","nukleus/models/llm","nukleus/models/upscale"],"models":2}},
+{"step":"kira-service/models/a.gguf","value":{"files":["nukleus","nukleus/models","nukleus/models/a.gguf","nukleus/models/companion","nukleus/models/llm","nukleus/models/upscale"],"models":2}},
+{"step":"kira-canvas/models/a.gguf","value":{"files":["kira-canvas","nukleus","nukleus/models","nukleus/models/a.gguf","nukleus/models/companion","nukleus/models/llm","nukleus/models/upscale"],"models":2}},
+{"step":"kira-canvas/other/a.gguf","value":{"files":["kira-canvas","kira-canvas/other","kira-canvas/other/a.gguf","nukleus","nukleus/models","nukleus/models/companion","nukleus/models/llm","nukleus/models/upscale"],"models":2}},
+{"step":"kira-service/models/a.gguf beside the current one","value":{"files":["kira-service","kira-service/models","kira-service/models/a.gguf","nukleus","nukleus/models","nukleus/models/b.gguf"],"started":false}},
+{"step":"kira-canvas/models/a.gguf beside the current one","value":{"files":["kira-canvas","kira-canvas/models","kira-canvas/models/a.gguf","nukleus","nukleus/models","nukleus/models/b.gguf"],"started":false}}
+]

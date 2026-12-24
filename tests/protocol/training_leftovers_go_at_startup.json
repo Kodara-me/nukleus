@@ -1,0 +1,5 @@
+[
+{"received":[{"type":"authenticated"},{"operations":["model-routing","lora.train"],"state":"ready","textChatEngines":[],"type":"capabilities"}],"step":"start"},
+{"step":"training folder","value":false},
+{"step":"storage","value":{"companion/kept.safetensors":"weights"}}
+]

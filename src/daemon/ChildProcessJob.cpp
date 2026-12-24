@@ -1,8 +1,6 @@
 #include "ChildProcessJob.h"
 
-#include <QtGlobal>
-
-#ifdef Q_OS_WIN
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -10,7 +8,11 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#endif
 
+namespace nukleus
+{
+#ifdef _WIN32
 bool endChildrenWithThisProcess()
 {
     HANDLE job = CreateJobObjectW(nullptr, nullptr);
@@ -26,8 +28,6 @@ bool endChildrenWithThisProcess()
     return true;
 }
 #else
-bool endChildrenWithThisProcess()
-{
-    return true;
-}
+bool endChildrenWithThisProcess() { return true; }
 #endif
+} // namespace nukleus

@@ -1,409 +1,232 @@
 #include "SdCliRunner.h"
 
-#include <QDebug>
-#include <QFileInfo>
-#include <QProcess>
-#include <QRegularExpression>
-#include <QTimer>
-#include <nukleus/ModelOptions.h>
+#include "Log.h"
 
-#include <algorithm>
+#include <nukleus/protocol/Text.h>
 
+#include <boost/asio/post.hpp>
+
+#include <charconv>
+#include <cstdio>
+
+namespace nukleus
+{
 namespace
 {
-QString quotedCommandArgument(const QString &argument)
-{
-    QString quotedArgument = argument;
-    const QString escapedQuote = QString(QLatin1Char('\'')) + QLatin1Char('\\') + QLatin1Char('\'')
-                                 + QLatin1Char('\'');
-    quotedArgument.replace(QLatin1Char('\''), escapedQuote);
-    return QLatin1Char('\'') + quotedArgument + QLatin1Char('\'');
-}
-}
+constexpr auto TerminateGrace = std::chrono::seconds(3);
 
-SdCliRunner::SdCliRunner(const QString &executablePath, QObject *parent)
-    : QObject(parent)
-    , m_executablePath(executablePath)
-    , m_process(new QProcess(this))
+// Text with every run of white space as one space.
+std::string simplified(std::string_view value)
 {
-    m_process->setProcessChannelMode(QProcess::SeparateChannels);
-    qRegisterMetaType<SdCliGenerationResult>();
-    qRegisterMetaType<SdCliUpscaleResult>();
-    qRegisterMetaType<Nukleus::GenerationProgress>();
-    connect(m_process, &QProcess::started, this, [this] {
-        if (m_requestType != RequestType::Generation) {
-            return;
-        }
-        if (const auto progress = m_progressParser.starting()) {
-            emit generationProgressChanged(*progress);
-        }
-    });
-    connect(m_process, &QProcess::readyReadStandardOutput, this, [this] {
-        if (m_requestType == RequestType::Generation) {
-            appendGenerationOutput(m_process->readAllStandardOutput(), false);
-        }
-    });
-    connect(m_process, &QProcess::readyReadStandardError, this, [this] {
-        if (m_requestType == RequestType::Generation) {
-            appendGenerationOutput(m_process->readAllStandardError(), true);
-        }
-    });
-    connect(m_process,
-            &QProcess::finished,
-            this,
-            [this](int exitCode, QProcess::ExitStatus exitStatus) {
-                if (m_requestType == RequestType::None) {
-                    return;
-                }
-                const RequestType completedRequest = m_requestType;
-                m_requestType = RequestType::None;
-                const bool succeeded = exitStatus == QProcess::NormalExit && exitCode == 0;
-                if (completedRequest == RequestType::Help) {
-                    emit helpFinished(succeeded);
-                } else if (completedRequest == RequestType::Generation) {
-                    appendGenerationOutput(m_process->readAllStandardOutput(), false);
-                    appendGenerationOutput(m_process->readAllStandardError(), true);
-                    emitGenerationFinished(succeeded && !m_memoryFailure, exitCode);
-                } else if (completedRequest == RequestType::Upscale) {
-                    emitUpscaleFinished(succeeded, exitCode);
-                }
-            });
-    connect(m_process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
-        if (m_requestType == RequestType::None || error != QProcess::FailedToStart) {
-            return;
-        }
-
-        const RequestType failedRequest = m_requestType;
-        m_requestType = RequestType::None;
-        if (failedRequest == RequestType::Help) {
-            emit helpFinished(false);
-        } else if (failedRequest == RequestType::Generation) {
-            qInfo().noquote() << QStringLiteral("[Nukleus][sd-cli] Process error: %1").arg(m_process->errorString());
-            m_standardError += m_process->errorString();
-            emitGenerationFinished(false, -1);
-        } else if (failedRequest == RequestType::Upscale) {
-            emitUpscaleFinished(false, -1);
-        }
-    });
-}
-
-QString SdCliRunner::executablePath() const
-{
-    return m_executablePath;
-}
-
-SdCliHelp SdCliRunner::parseHelp(const QString &help)
-{
-    const QStringList lines = help.split(QLatin1Char('\n'));
-    // An option's description: its own line and the indented continuation lines that follow it.
-    const auto description = [&lines](const QString &flag) -> QString {
-        const QRegularExpression start(QStringLiteral("^\\s*(-\\w, )?%1(\\s|$)").arg(QRegularExpression::escape(flag)));
-        for (qsizetype i = 0; i < lines.size(); ++i) {
-            if (!start.match(lines.at(i)).hasMatch()) continue;
-            QString text = lines.at(i);
-            for (qsizetype next = i + 1; next < lines.size(); ++next) {
-                const QString line = lines.at(next).trimmed();
-                if (line.isEmpty() || line.startsWith(QLatin1Char('-'))) break;
-                text += QLatin1Char(' ') + line;
-            }
-            return text.simplified();
-        }
-        return {};
-    };
-    const auto names = [](const QString &list) {
-        QStringList result;
-        for (QString name : list.split(QLatin1Char(','), Qt::SkipEmptyParts)) {
-            name = name.trimmed();
-            while (name.endsWith(QLatin1Char('.'))) name.chop(1);
-            if (!name.isEmpty()) result.append(name);
-        }
-        return result;
-    };
-    static const QRegularExpression oneOf(QStringLiteral("one of \\[([^\\]]*)\\]"));
-    static const QRegularExpression examples(QStringLiteral("examples: ([^)]*)\\)"));
-    static const QRegularExpression presets(QStringLiteral("preset: (.*)$"));
-    static const QRegularExpression numberDefault(QStringLiteral("\\(default: (\\d+)\\)"));
-    SdCliHelp result;
-    for (const QString &flag : Nukleus::Protocol::animationHelpChoiceFlags()) {
-        const QString text = description(flag);
-        QRegularExpressionMatch match = oneOf.match(text);
-        if (!match.hasMatch()) match = examples.match(text);
-        if (!match.hasMatch()) match = presets.match(text);
-        if (match.hasMatch()) result.choices.insert(flag, names(match.captured(1)));
+    std::string result;
+    for (const char c : value) {
+        const bool space = c == ' ' || (c >= '\t' && c <= '\r');
+        if (!space) result += c;
+        else if (!result.empty() && result.back() != ' ') result += ' ';
     }
-    const auto fps = numberDefault.match(description(QStringLiteral("--fps")));
-    if (fps.hasMatch()) result.defaultFps = fps.captured(1).toInt();
-    const auto steps = numberDefault.match(description(QStringLiteral("--steps")));
-    if (steps.hasMatch()) result.defaultSteps = steps.captured(1).toInt();
+    if (result.ends_with(' ')) result.pop_back();
     return result;
 }
 
-void SdCliRunner::runHelp()
+// An option's description: its own line and the indented continuation lines that follow it.
+std::string helpDescription(const StringList &lines, std::string_view flag)
 {
-    start(RequestType::Help, {QStringLiteral("--help")});
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        auto line = simplified(lines[i]) + " ";
+        // "-s, --seed <int>"
+        const bool shortForm = line.size() > 4 && line[0] == '-' && line[1] != '-' && line.compare(2, 2, ", ") == 0;
+        if (!std::string_view(line).substr(shortForm ? 4 : 0).starts_with(std::string(flag) + " ")) continue;
+        for (auto next = i + 1; next < lines.size(); ++next) {
+            const auto continuation = simplified(lines[next]);
+            if (continuation.empty() || continuation.starts_with('-')) break;
+            line += continuation + " ";
+        }
+        return simplified(line);
+    }
+    return {};
+}
+
+// What stands between two marks; up to the end of the text when the second is empty.
+std::optional<std::string> between(std::string_view text, std::string_view start, std::string_view end)
+{
+    const auto position = text.find(start);
+    if (position == std::string_view::npos) return std::nullopt;
+    const auto rest = text.substr(position + start.size());
+    const auto stop = end.empty() ? rest.size() : rest.find(end);
+    return stop == std::string_view::npos ? std::nullopt : std::optional<std::string>(rest.substr(0, stop));
+}
+
+std::optional<int> numberDefault(std::string_view description)
+{
+    const auto text = between(description, "(default: ", ")");
+    int value = 0;
+    if (!text) return std::nullopt;
+    const auto [end, error] = std::from_chars(text->data(), text->data() + text->size(), value);
+    return error == std::errc() && end == text->data() + text->size() ? std::optional(value) : std::nullopt;
+}
+} // namespace
+
+SdCliHelp SdCliRunner::parseHelp(std::string_view help)
+{
+    const auto lines = text::split(help, '\n');
+    SdCliHelp result;
+    for (const auto &flag : animationHelpChoiceFlags()) {
+        const auto description = helpDescription(lines, flag);
+        auto list = between(description, "one of [", "]");
+        if (!list) list = between(description, "examples: ", ")");
+        if (!list) list = between(description, "preset: ", "");
+        if (!list) continue;
+        auto &names = result.choices[flag];
+        for (auto name : text::split(*list, ',')) {
+            name = text::trimmed(name);
+            while (name.ends_with('.')) name.pop_back();
+            if (!name.empty()) names.push_back(name);
+        }
+    }
+    result.defaultFps = numberDefault(helpDescription(lines, "--fps"));
+    result.defaultSteps = numberDefault(helpDescription(lines, "--steps"));
+    return result;
+}
+
+StringList generationArguments(const GenerationRequest &request)
+{
+    // Each LoRA of the request is a tag at the end of the prompt, unless its weight is 0; the directory only
+    // follows a tag, so a job without LoRAs is unchanged.
+    std::string prompt = request.prompt;
+    bool loraTag = false;
+    for (const auto &[name, weight] : request.loras) {
+        if (weight == 0) continue;
+        prompt += " <lora:" + name + ":" + text::number(weight, 15) + ">";
+        loraTag = true;
+    }
+    StringList arguments{request.diffusionModel ? "--diffusion-model" : "--model", request.modelPath,
+                         "--prompt", prompt,
+                         "--negative-prompt", request.negativePrompt,
+                         "--width", std::to_string(request.width),
+                         "--height", std::to_string(request.height),
+                         "--steps", std::to_string(request.steps),
+                         "--cfg-scale", text::number(request.cfgScale, 17),
+                         "--seed", std::to_string(request.seed),
+                         "--output", request.outputPath,
+                         "--offload-to-cpu", "--diffusion-fa", "--vae-conv-direct"};
+    const auto add = [&arguments](std::initializer_list<std::string> values) { arguments.insert(arguments.end(), values); };
+    if (!request.sampler.empty()) add({"--sampling-method", request.sampler});
+    if (!request.scheduler.empty()) add({"--scheduler", request.scheduler});
+    if (!request.vaePath.empty()) add({"--vae", request.vaePath});
+    if (!request.llmPath.empty()) add({"--llm", request.llmPath});
+    if (!request.llmVisionPath.empty()) add({"--llm_vision", request.llmVisionPath});
+    for (const auto &path : request.referenceImagePaths) add({"-r", path});
+    if (!request.referenceImagePaths.empty()) add({"--flow-shift", "3", "--model-args", "qwen_image_zero_cond_t=true"});
+    if (!request.baseImagePath.empty()) {
+        add({"--init-img", request.baseImagePath, "--strength", text::number(request.baseImageStrength, 17)});
+        if (!request.maskImagePath.empty()) add({"--mask", request.maskImagePath});
+    }
+    if (!request.controlNetPath.empty() && !request.controlImagePath.empty())
+        add({"--control-net", request.controlNetPath, "--control-image", request.controlImagePath,
+             "--control-strength", text::number(request.controlStrength)});
+    if (loraTag) add({"--lora-model-dir", request.loraDirectory});
+    if (request.clipSkip > 0) add({"--clip-skip", std::to_string(request.clipSkip)});
+    return arguments;
+}
+
+SdCliRunner::SdCliRunner(boost::asio::io_context &context, files::Path executable, Events events)
+    : m_context(context), m_executable(std::move(executable)), m_events(std::move(events)), m_killTimer(context)
+{
 }
 
 bool SdCliRunner::runGeneration(const GenerationRequest &request)
 {
-    // Each LoRA of the request is a tag at the end of the prompt, unless its weight is 0; the directory only
-    // follows a tag, so a job without LoRAs is unchanged.
-    QString prompt = request.prompt;
-    bool loraTag = false;
-    for (const auto &[name, weight] : request.loras) {
-        if (weight == 0) continue;
-        prompt += QStringLiteral(" <lora:%1:%2>").arg(name, QString::number(weight, 'g', 15));
-        loraTag = true;
-    }
-    QStringList arguments = {
-        request.diffusionModel ? QStringLiteral("--diffusion-model") : QStringLiteral("--model"), request.modelPath,
-        QStringLiteral("--prompt"), prompt,
-        QStringLiteral("--negative-prompt"), request.negativePrompt,
-        QStringLiteral("--width"), QString::number(request.width),
-        QStringLiteral("--height"), QString::number(request.height),
-        QStringLiteral("--steps"), QString::number(request.steps),
-        QStringLiteral("--cfg-scale"), QString::number(request.cfgScale, 'g', 17),
-        QStringLiteral("--seed"), QString::number(request.seed),
-        QStringLiteral("--output"), request.outputPath,
-        QStringLiteral("--offload-to-cpu"),
-        QStringLiteral("--diffusion-fa"),
-        QStringLiteral("--vae-conv-direct")};
-    if (!request.sampler.isEmpty()) arguments.append({QStringLiteral("--sampling-method"), request.sampler});
-    if (!request.scheduler.isEmpty()) arguments.append({QStringLiteral("--scheduler"), request.scheduler});
-    if (!request.vaePath.isEmpty()) arguments.append({QStringLiteral("--vae"), request.vaePath});
-    if (!request.llmPath.isEmpty()) arguments.append({QStringLiteral("--llm"), request.llmPath});
-    if (!request.llmVisionPath.isEmpty()) arguments.append({QStringLiteral("--llm_vision"), request.llmVisionPath});
-    if (!request.clipLPath.isEmpty()) arguments.append({QStringLiteral("--clip_l"), request.clipLPath});
-    if (!request.clipGPath.isEmpty()) arguments.append({QStringLiteral("--clip_g"), request.clipGPath});
-    if (!request.referenceImagePaths.isEmpty()) {
-        for (const QString &path : request.referenceImagePaths) arguments.append({QStringLiteral("-r"), path});
-        arguments.append({QStringLiteral("--flow-shift"), QStringLiteral("3"),
-            QStringLiteral("--model-args"), QStringLiteral("qwen_image_zero_cond_t=true")});
-    }
-    if (!request.baseImagePath.isEmpty()) {
-        arguments.append({QStringLiteral("--init-img"), request.baseImagePath,
-                          QStringLiteral("--strength"), QString::number(request.baseImageStrength, 'g', 17)});
-        if (!request.maskImagePath.isEmpty()) arguments.append({QStringLiteral("--mask"), request.maskImagePath});
-    }
-    if (!request.controlNetPath.isEmpty() && !request.controlImagePath.isEmpty()) {
-        arguments.append({QStringLiteral("--control-net"), request.controlNetPath,
-                          QStringLiteral("--control-image"), request.controlImagePath,
-                          QStringLiteral("--control-strength"),
-                          QString::number(request.controlStrength, 'g', QLocale::FloatingPointShortest)});
-    }
-    if (loraTag) arguments.append({QStringLiteral("--lora-model-dir"), request.loraDirectory});
-    if (request.clipSkip > 0) arguments.append({QStringLiteral("--clip-skip"), QString::number(request.clipSkip)});
-    if (m_requestType != RequestType::None || m_executablePath.isEmpty()) {
-        return false;
-    }
-
-    m_memoryFailure = false;
-    m_standardOutput.clear();
-    m_standardError.clear();
-    m_pendingStandardOutput.clear();
-    m_pendingStandardError.clear();
-    m_generationElapsed.start();
-    emit generationProgressChanged(m_progressParser.begin(request.steps));
-    logGenerationStart(request, arguments);
-    return start(RequestType::Generation, arguments, request.outputPath);
+    if (m_process) return false;
+    logInfo("[Nukleus][sd-cli] Starting image generation");
+    return start(generationArguments(request), m_parser.begin(request.steps));
 }
 
-bool SdCliRunner::runVideo(const QStringList &arguments, const QString &outputPath, std::optional<int> totalSteps, bool twoPasses,
-                           bool postProcessed)
+bool SdCliRunner::runVideo(const StringList &arguments, std::optional<int> totalSteps, bool twoPasses, bool postProcessed)
 {
-    if (m_requestType != RequestType::None || m_executablePath.isEmpty()) {
-        return false;
-    }
-
-    m_memoryFailure = false;
-    m_standardOutput.clear();
-    m_standardError.clear();
-    m_pendingStandardOutput.clear();
-    m_pendingStandardError.clear();
-    m_generationElapsed.start();
-    emit generationProgressChanged(m_progressParser.beginVideo(totalSteps, twoPasses, postProcessed));
-    qInfo().noquote() << QStringLiteral("[Nukleus][sd-cli] Starting image-to-video generation");
-    qInfo().noquote() << QStringLiteral("[Nukleus][sd-cli] Command:\n%1").arg(commandLine(arguments));
-    return start(RequestType::Generation, arguments, outputPath);
+    if (m_process) return false;
+    logInfo("[Nukleus][sd-cli] Starting image-to-video generation");
+    return start(arguments, m_parser.beginVideo(totalSteps, twoPasses, postProcessed));
 }
 
-bool SdCliRunner::runUpscale(const QStringList &arguments, const QString &outputPath)
+bool SdCliRunner::runUpscale(const StringList &arguments) { return !m_process && start(arguments, std::nullopt); }
+
+bool SdCliRunner::start(const StringList &arguments, const std::optional<Progress> &preparing)
 {
-    return start(RequestType::Upscale, arguments, outputPath);
+    m_quiet = !preparing;
+    m_memoryFailure = false;
+    m_result = {};
+    m_result.arguments = arguments;
+    m_outputLines.clear();
+    m_errorLines.clear();
+    m_started = std::chrono::steady_clock::now();
+    report(preparing);
+    logInfo("[Nukleus][sd-cli] Command:\n" + commandLine(arguments));
+    m_process = std::make_unique<ChildProcess>(m_context);
+    const bool started = m_process->start({m_executable, arguments},
+        [this](std::string_view bytes, bool standardError) { readOutput(bytes, standardError); },
+        [this](const ProcessExit &exit) { finish(exit); });
+    // Before the event loop reads any output.
+    if (started && !m_quiet)
+        boost::asio::post(m_context, [this, running = m_process.get()] {
+            if (m_process.get() == running) report(m_parser.starting());
+        });
+    return true;
 }
 
 void SdCliRunner::cancel()
 {
-    if (m_requestType == RequestType::None || m_process->state() == QProcess::NotRunning) {
-        return;
-    }
+    if (!m_process) return;
     m_process->terminate();
-    QTimer::singleShot(3000, m_process, [process = m_process] {
-        if (process->state() != QProcess::NotRunning) {
-            process->kill();
-        }
-    });
+    m_killTimer.start(TerminateGrace, [this] { if (m_process) m_process->kill(); });
 }
 
-std::optional<SdCliGenerationResult> SdCliRunner::lastGenerationResult() const
+void SdCliRunner::report(const std::optional<Progress> &progress) const
 {
-    return m_lastGenerationResult;
+    if (progress) m_events.progress(*progress);
 }
 
-bool SdCliRunner::start(RequestType requestType, const QStringList &arguments, const QString &outputPath)
+void SdCliRunner::readOutput(std::string_view bytes, bool standardError)
 {
-    if (m_requestType != RequestType::None || m_executablePath.isEmpty()) {
-        return false;
-    }
-
-    m_requestType = requestType;
-    m_arguments = arguments;
-    m_outputPath = outputPath;
-    m_process->start(m_executablePath, arguments);
-    return true;
+    if (m_quiet) return;
+    (standardError ? m_result.standardError : m_result.standardOutput).append(bytes);
+    (standardError ? m_errorLines : m_outputLines).append(bytes,
+        [this, standardError](const std::string &line) { processLine(line, standardError); },
+        // The progress bar's current counter has no terminator until the next redraw; read it now instead of one
+        // step late. Its full line is still logged when it ends.
+        [this](const std::string &partial) { report(m_parser.processPartialLine(partial)); });
 }
 
-void SdCliRunner::emitGenerationFinished(bool succeeded, int exitCode)
+void SdCliRunner::processLine(const std::string &line, bool standardError)
 {
-    flushGenerationOutput(false);
-    flushGenerationOutput(true);
-    const std::optional<Nukleus::GenerationProgress> progress = succeeded ? m_progressParser.complete() : m_progressParser.failed();
-    if (progress.has_value()) {
-        emit generationProgressChanged(*progress);
-    }
-    m_lastGenerationResult = {succeeded,
-                              exitCode,
-                              m_arguments,
-                              m_standardOutput,
-                              m_standardError,
-                              m_outputPath};
-    logGenerationFinish(succeeded, exitCode);
-    m_arguments.clear();
-    m_outputPath.clear();
-    emit generationFinished(*m_lastGenerationResult);
-}
-
-void SdCliRunner::emitUpscaleFinished(bool succeeded, int exitCode)
-{
-    const SdCliUpscaleResult result = {succeeded, exitCode, m_outputPath};
-    m_arguments.clear();
-    m_outputPath.clear();
-    emit upscaleFinished(result);
-}
-
-void SdCliRunner::appendGenerationOutput(const QByteArray &data, bool standardError)
-{
-    if (data.isEmpty()) {
-        return;
-    }
-
-    const QString text = QString::fromLocal8Bit(data);
-    QString &collected = standardError ? m_standardError : m_standardOutput;
-    QString &pending = standardError ? m_pendingStandardError : m_pendingStandardOutput;
-    collected.append(text);
-    pending.append(text);
-
-    qsizetype newlineIndex = pending.indexOf(QLatin1Char('\n'));
-    qsizetype carriageReturnIndex = pending.indexOf(QLatin1Char('\r'));
-    while (newlineIndex >= 0 || carriageReturnIndex >= 0) {
-        const qsizetype lineEnd = newlineIndex < 0 ? carriageReturnIndex
-                                                    : (carriageReturnIndex < 0 ? newlineIndex
-                                                                              : std::min(newlineIndex, carriageReturnIndex));
-        const QString line = pending.left(lineEnd);
-        pending.remove(0, lineEnd + 1);
-        if (!line.isEmpty()) {
-            const QString stream = standardError ? QStringLiteral("stderr") : QStringLiteral("stdout");
-            qInfo().noquote() << QStringLiteral("[sd-cli][%1] %2").arg(stream, line);
-            emit generationOutput(stream, line);
-            processGenerationLine(line);
-        }
-        newlineIndex = pending.indexOf(QLatin1Char('\n'));
-        carriageReturnIndex = pending.indexOf(QLatin1Char('\r'));
-    }
-    // The progress bar's current counter has no terminator until the next redraw; read it now
-    // instead of one step late. Its full line is still logged when it ends.
-    if (!pending.isEmpty()) {
-        if (const auto progress = m_progressParser.processPartialLine(pending))
-            emit generationProgressChanged(*progress);
-    }
-}
-
-void SdCliRunner::flushGenerationOutput(bool standardError)
-{
-    QString &pending = standardError ? m_pendingStandardError : m_pendingStandardOutput;
-    if (pending.isEmpty()) {
-        return;
-    }
-
-    const QString stream = standardError ? QStringLiteral("stderr") : QStringLiteral("stdout");
-    qInfo().noquote() << QStringLiteral("[sd-cli][%1] %2").arg(stream, pending);
-    emit generationOutput(stream, pending);
-    processGenerationLine(pending);
-    pending.clear();
-}
-
-void SdCliRunner::processGenerationLine(const QString &line)
-{
-    const bool fatalError = line.contains(QStringLiteral("[ERROR"), Qt::CaseInsensitive)
-        || line.contains(QStringLiteral("fatal"), Qt::CaseInsensitive);
-    if (!m_memoryFailure && fatalError && (line.contains(QStringLiteral("ErrorOutOfDeviceMemory"), Qt::CaseInsensitive)
-        || line.contains(QStringLiteral("ErrorOutOfHostMemory"), Qt::CaseInsensitive))) {
+    const std::string_view stream = standardError ? "stderr" : "stdout";
+    logInfo("[sd-cli][" + std::string(stream) + "] " + line);
+    m_events.output(stream, line);
+    const bool fatal = text::containsIgnoringCase(line, "[ERROR") || text::containsIgnoringCase(line, "fatal");
+    if (!m_memoryFailure && fatal
+        && (text::containsIgnoringCase(line, "ErrorOutOfDeviceMemory") || text::containsIgnoringCase(line, "ErrorOutOfHostMemory"))) {
         m_memoryFailure = true;
-        m_standardError += QStringLiteral("\nBackend memory allocation failed: ") + line;
-        // Wait for QProcess::finished before releasing the queue or temporary files.
-        if (m_process->state() != QProcess::NotRunning)
-            m_process->kill();
+        m_result.standardError += "\nBackend memory allocation failed: " + line;
+        // The queue and the temporary files are released once the process has ended.
+        m_process->kill();
     }
-
-    if (const std::optional<Nukleus::GenerationProgress> progress = m_progressParser.processLine(line)) {
-        emit generationProgressChanged(*progress);
-    }
+    report(m_parser.processLine(line));
 }
 
-void SdCliRunner::logGenerationStart(const GenerationRequest &request, const QStringList &arguments) const
+void SdCliRunner::finish(const ProcessExit &exit)
 {
-    qInfo().noquote() << QStringLiteral("[Nukleus][sd-cli] Starting text-to-image generation");
-    qInfo().noquote() << QStringLiteral("[Nukleus][sd-cli] Executable: %1").arg(m_executablePath);
-    qInfo().noquote() << QStringLiteral("[Nukleus][generation] Resolution: %1x%2").arg(request.width).arg(request.height);
-    qInfo().noquote() << QStringLiteral("[Nukleus][generation] Steps: %1").arg(request.steps);
-    qInfo().noquote() << QStringLiteral("[Nukleus][generation] CFG: %1").arg(request.cfgScale, 0, 'g', 17);
-    qInfo().noquote() << QStringLiteral("[Nukleus][generation] Clip skip: %1").arg(request.clipSkip);
-    qInfo().noquote() << QStringLiteral("[Nukleus][generation] Sampler: %1").arg(request.sampler);
-    qInfo().noquote() << QStringLiteral("[Nukleus][generation] Scheduler: %1").arg(request.scheduler);
-    qInfo().noquote() << QStringLiteral("[Nukleus][generation] Seed: %1").arg(request.seed);
-    if (!request.baseImagePath.isEmpty()) {
-        qInfo().noquote() << QStringLiteral("[Nukleus][generation] Base image: %1").arg(request.baseImagePath);
-        qInfo().noquote() << QStringLiteral("[Nukleus][generation] Base image strength: %1")
-                                 .arg(request.baseImageStrength, 0, 'f', 2);
-        if (!request.maskImagePath.isEmpty())
-            qInfo().noquote() << QStringLiteral("[Nukleus][generation] Mask image: %1").arg(request.maskImagePath);
-    }
-    if (!request.controlNetPath.isEmpty()) {
-        qInfo().noquote() << QStringLiteral("[Nukleus][generation] ControlNet: %1").arg(request.controlNetPath);
-        qInfo().noquote() << QStringLiteral("[Nukleus][generation] Control image: %1").arg(request.controlImagePath);
-        qInfo().noquote() << QStringLiteral("[Nukleus][generation] Control strength: %1")
-                                 .arg(request.controlStrength, 0, 'g', 17);
-    }
-    for (const auto &[name, weight] : request.loras)
-        qInfo().noquote() << QStringLiteral("[Nukleus][generation] LoRA: %1 (weight %2)").arg(name).arg(weight, 0, 'g', 15);
-    qInfo().noquote() << QStringLiteral("[Nukleus][sd-cli] Command:\n%1")
-                             .arg(commandLine(arguments));
+    m_killTimer.stop();
+    if (const auto rest = m_outputLines.takeRest(); !rest.empty()) processLine(rest, false);
+    if (const auto rest = m_errorLines.takeRest(); !rest.empty()) processLine(rest, true);
+    m_result.succeeded = exit.succeeded() && !m_memoryFailure;
+    m_result.exitCode = exit.code;
+    m_result.standardError += exit.startError;
+    if (!m_quiet) report(m_result.succeeded ? m_parser.complete() : m_parser.failed());
+    char elapsed[32];
+    std::snprintf(elapsed, sizeof(elapsed), "%.1f s", std::chrono::duration<double>(std::chrono::steady_clock::now() - m_started).count());
+    logInfo("[Nukleus][sd-cli] Finished with exit code " + std::to_string(exit.code) + " after " + elapsed);
+    m_process.reset();
+    // The handler may start the next run.
+    const auto result = std::exchange(m_result, {});
+    m_events.finished(result);
 }
-
-void SdCliRunner::logGenerationFinish(bool succeeded, int exitCode) const
-{
-    const double elapsedSeconds = m_generationElapsed.isValid() ? m_generationElapsed.elapsed() / 1000.0 : 0.0;
-    qInfo().noquote() << QStringLiteral("[Nukleus][sd-cli] Finished");
-    qInfo().noquote() << QStringLiteral("[Nukleus][sd-cli] Exit code: %1").arg(exitCode);
-    qInfo().noquote() << QStringLiteral("[Nukleus][sd-cli] Output: %1").arg(m_outputPath);
-    qInfo().noquote() << QStringLiteral("[Nukleus][sd-cli] Elapsed: %1 s").arg(elapsedSeconds, 0, 'f', 1);
-    if (!succeeded && !m_standardError.isEmpty()) {
-        qInfo().noquote() << QStringLiteral("[Nukleus][sd-cli] Generation failed; stderr was captured above.");
-    }
-}
-
-QString SdCliRunner::commandLine(const QStringList& arguments) const
-{
-    QStringList parts{quotedCommandArgument(m_executablePath)};
-    for (const auto& argument : arguments) parts.append(quotedCommandArgument(argument));
-    return parts.join(QLatin1Char(' '));
-}
+} // namespace nukleus

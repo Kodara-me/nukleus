@@ -1,52 +1,52 @@
 #pragma once
 
-#include <QElapsedTimer>
-#include <QObject>
-#include <QString>
-#include <QTimer>
+#include "ChildProcess.h"
+#include "Timer.h"
 
-class QProcess;
+#include <chrono>
+#include <functional>
+#include <string>
 
-// Owns the processes of one external tool run: the process QProcess starts and everything it starts in turn,
-// so that stopping the run leaves nothing behind (a Python virtual environment's launcher starts the real
-// interpreter as its own child). Windows puts the process in a job object of its own, nested in the daemon's;
-// Linux starts it in a process group of its own.
-//
-// Use: prepare() before QProcess::start(), attach() from the started() signal, stop() to end the whole tree.
-// ended() is emitted once after stop(), when no process of the tree remains.
-class ProcessTree final : public QObject
+namespace nukleus
 {
-    Q_OBJECT
-
+// Owns the processes of one external tool run: the started process and everything it starts in turn, so that
+// stopping the run leaves nothing behind (a Python virtual environment's launcher starts the real interpreter as
+// its own child). Windows puts the process in a job object of its own, nested in the daemon's; Linux uses the
+// process group ChildProcess gives it.
+//
+// Use: start the ChildProcess suspended, attach() it at once, stop() to end the whole tree.
+class ProcessTree
+{
 public:
-    explicit ProcessTree(QObject *parent = nullptr);
-    ~ProcessTree() override;
+    explicit ProcessTree(boost::asio::io_context &context) : m_poll(context) {}
+    // Kills what remains of the tree.
+    ~ProcessTree();
+    ProcessTree(const ProcessTree &) = delete;
+    ProcessTree &operator=(const ProcessTree &) = delete;
 
-    // Makes the process start in a tree of its own. Call before start().
-    void prepare(QProcess &process);
     // Takes the started process into the tree, before it can start a child. Returns false, with the reason in
     // error, when it could not; the caller then ends the process itself.
-    bool attach(const QProcess &process, QString *error = nullptr);
+    bool attach(const ChildProcess &process, std::string *error = nullptr);
     // True while a process of the tree remains.
     bool isRunning() const;
-    // Ends every process of the tree and, once none remains, emits ended(). Linux sends SIGTERM to the group,
-    // then SIGKILL after a short grace period; Windows ends the job object at once.
-    void stop();
-
-signals:
-    void ended();
+    // Ends every process of the tree and, once none remains, calls ended from the event loop. Linux sends SIGTERM
+    // to the group, then SIGKILL after a short grace period; Windows ends the job object at once. A second call
+    // changes nothing.
+    void stop(std::function<void()> ended);
 
 private:
     void poll();
     void terminate(bool force);
 
-    QTimer m_poll;
-    QElapsedTimer m_stopClock;
+    Timer m_poll;
+    std::function<void()> m_ended;
+    std::chrono::steady_clock::time_point m_stopTime;
     bool m_stopping = false;
     bool m_forced = false;
-#ifdef Q_OS_WIN
+#ifdef _WIN32
     void *m_job = nullptr;
 #else
-    qint64 m_group = 0;
+    std::int64_t m_group = 0;
 #endif
 };
+} // namespace nukleus

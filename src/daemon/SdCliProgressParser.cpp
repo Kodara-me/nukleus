@@ -1,47 +1,48 @@
 #include "SdCliProgressParser.h"
 
-#include <QObject>
-#include <QRegularExpression>
+#include "ToolOutput.h"
+
+#include <nukleus/protocol/Text.h>
 
 #include <algorithm>
 
-Nukleus::GenerationProgress SdCliProgressParser::begin(int samplingSteps)
+namespace nukleus
 {
-    m_samplingSteps = samplingSteps;
-    m_percentage = 0;
-    m_stage = Nukleus::GenerationProgressStage::Preparing;
-    m_samplingStarted = false;
-    m_currentStep.reset();
-    m_hasProgress = true;
-    m_video = false;
-    m_postProcessed = false;
-    return {Nukleus::GenerationProgressStage::Preparing,
-            std::nullopt,
-            std::nullopt,
-            0,
-            QObject::tr("Preparing generation…")};
+namespace
+{
+using Stage = ProgressStage;
+
+std::string stepText(std::string_view label, int step, int total)
+{
+    return std::string(label) + " " + std::to_string(step) + " / " + std::to_string(total);
 }
 
-Nukleus::GenerationProgress SdCliProgressParser::beginVideo(std::optional<int> totalSteps, bool twoPasses,
-                                                            bool postProcessed)
+// Sampling takes 15 to 90 percent of a job.
+int samplingPercentage(int completed, int total) { return 15 + (completed * 75 + total / 2) / total; }
+
+bool mentions(std::string_view line, std::string_view part) { return text::containsIgnoringCase(line, part); }
+} // namespace
+
+Progress SdCliProgressParser::begin(int samplingSteps)
 {
-    auto progress = begin(totalSteps.value_or(0));
+    *this = {};
+    m_samplingSteps = samplingSteps;
+    return {.statusText = "Preparing generation…"};
+}
+
+Progress SdCliProgressParser::beginVideo(std::optional<int> totalSteps, bool twoPasses, bool postProcessed)
+{
+    begin(totalSteps.value_or(0));
     m_video = true;
     m_postProcessed = postProcessed;
     m_expectedTotalSteps = totalSteps && *totalSteps > 0 ? totalSteps : std::nullopt;
-    m_completedPassSteps = 0;
-    m_passSteps = 0;
-    m_passIndex = 0;
     m_twoPasses = twoPasses;
-    m_samplingDone = false;
-    progress.statusText = QObject::tr("Preparing animation…");
-    return progress;
+    return {.statusText = "Preparing animation…"};
 }
 
-std::optional<Nukleus::GenerationProgress> SdCliProgressParser::starting()
+std::optional<Progress> SdCliProgressParser::starting()
 {
-    return update(Nukleus::GenerationProgressStage::Starting, 2,
-                  m_video ? QObject::tr("Starting animation…") : QObject::tr("Starting image generation…"));
+    return update(Stage::Starting, 2, m_video ? "Starting animation…" : "Starting image generation…");
 }
 
 int SdCliProgressParser::videoTotalSteps(int passSteps) const
@@ -52,173 +53,122 @@ int SdCliProgressParser::videoTotalSteps(int passSteps) const
     return std::max(m_expectedTotalSteps.value_or(0), m_completedPassSteps + passSteps + remainingPass);
 }
 
-std::optional<Nukleus::GenerationProgress> SdCliProgressParser::processVideoLine(const QString &line)
+void SdCliProgressParser::finishVideoPass()
 {
-    using Stage = Nukleus::GenerationProgressStage;
-    static const QRegularExpression loading(QStringLiteral("loading (high noise )?(diffusion )?model from"),
-                                            QRegularExpression::CaseInsensitiveOption);
-    static const QRegularExpression generating(QStringLiteral("generate_video \\d+x\\d+x\\d+"));
-    if (loading.match(line).hasMatch())
-        return update(Stage::LoadingModel, 5, QObject::tr("Loading animation model…"));
-    // Printed once the conditions are ready, just before the first sampling step.
-    if (!m_samplingStarted && generating.match(line).hasMatch()) {
-        m_samplingStarted = true;
-        if (!m_expectedTotalSteps) return update(Stage::Sampling, 15, QObject::tr("Sampling video…"));
-        return update(Stage::Sampling, 15, QObject::tr("Sampling video %1 / %2").arg(1).arg(*m_expectedTotalSteps),
-                      1, *m_expectedTotalSteps);
-    }
-    if (m_samplingStarted && !m_samplingDone && line.contains(QStringLiteral("sampling(high noise) completed"))) {
-        m_completedPassSteps += m_passSteps;
-        m_passSteps = 0;
-        ++m_passIndex;
-        return std::nullopt;
-    }
-    if (m_samplingStarted && !m_samplingDone && line.contains(QStringLiteral("sampling completed"))) {
-        m_samplingDone = true;
-        m_completedPassSteps += m_passSteps;
-        m_passSteps = 0;
-        ++m_passIndex;
-        const int total = videoTotalSteps(0);
-        if (total <= 0) return update(Stage::Sampling, 90, QObject::tr("Sampling video…"));
-        return update(Stage::Sampling, 90, QObject::tr("Sampling video %1 / %2").arg(total).arg(total), total, total);
-    }
-    if (line.contains(QStringLiteral("generating latent video completed")))
-        return update(Stage::Decoding, 94, QObject::tr("Decoding video…"));
-    // A post-processed video is saved once the post-processing step has written it.
-    if (line.contains(QStringLiteral("save result video")))
-        return m_postProcessed ? std::nullopt : update(Stage::Saving, 99, QObject::tr("Saving video…"));
-    static const QRegularExpression samplingCounter(QStringLiteral("\\b(\\d+)\\s*/\\s*(\\d+)\\b"));
-    return videoSamplingProgress(samplingCounter.match(line));
+    m_completedPassSteps += m_passSteps;
+    m_passSteps = 0;
+    ++m_passIndex;
 }
 
-std::optional<Nukleus::GenerationProgress> SdCliProgressParser::videoSamplingProgress(const QRegularExpressionMatch &match)
+std::optional<Progress> SdCliProgressParser::processVideoLine(std::string_view line)
+{
+    if (mentions(line, "loading model from") || mentions(line, "loading high noise model from")
+        || mentions(line, "loading diffusion model from") || mentions(line, "loading high noise diffusion model from"))
+        return update(Stage::LoadingModel, 5, "Loading animation model…");
+    // Printed once the conditions are ready, just before the first sampling step.
+    if (!m_samplingStarted && findVideoFrames(line)) {
+        m_samplingStarted = true;
+        if (!m_expectedTotalSteps) return update(Stage::Sampling, 15, "Sampling video…");
+        return update(Stage::Sampling, 15, stepText("Sampling video", 1, *m_expectedTotalSteps), 1, *m_expectedTotalSteps);
+    }
+    if (m_samplingStarted && !m_samplingDone && line.find("sampling(high noise) completed") != std::string_view::npos) {
+        finishVideoPass();
+        return std::nullopt;
+    }
+    if (m_samplingStarted && !m_samplingDone && line.find("sampling completed") != std::string_view::npos) {
+        m_samplingDone = true;
+        finishVideoPass();
+        const int total = videoTotalSteps(0);
+        if (total <= 0) return update(Stage::Sampling, 90, "Sampling video…");
+        return update(Stage::Sampling, 90, stepText("Sampling video", total, total), total, total);
+    }
+    if (line.find("generating latent video completed") != std::string_view::npos)
+        return update(Stage::Decoding, 94, "Decoding video…");
+    // A post-processed video is saved once the post-processing step has written it.
+    if (line.find("save result video") != std::string_view::npos)
+        return m_postProcessed ? std::nullopt : update(Stage::Saving, 99, "Saving video…");
+    return videoSamplingProgress(findStepCounter(line));
+}
+
+std::optional<Progress> SdCliProgressParser::videoSamplingProgress(const Counter &counter)
 {
     // Counters before sampling (loading) or after it (VAE tiling) are not sampling steps.
-    if (!m_samplingStarted || m_samplingDone || !match.hasMatch()) return std::nullopt;
-    const int completedSteps = match.captured(1).toInt();
-    const int passSteps = match.captured(2).toInt();
-    if (passSteps <= 0 || completedSteps < 0 || completedSteps > passSteps) return std::nullopt;
+    if (!m_samplingStarted || m_samplingDone || !counter) return std::nullopt;
+    const auto [completedSteps, passSteps] = *counter;
+    if (passSteps <= 0 || completedSteps > passSteps) return std::nullopt;
     m_passSteps = passSteps;
     const int total = videoTotalSteps(passSteps);
     const int completed = m_completedPassSteps + completedSteps;
     // As for images, the step being sampled is shown and the percentage follows completed steps.
-    const int runningStep = std::min(completed + 1, total);
-    const int percentage = 15 + (completed * 75 + total / 2) / total;
-    return update(Nukleus::GenerationProgressStage::Sampling, percentage,
-                  QObject::tr("Sampling video %1 / %2").arg(runningStep).arg(total), runningStep, total);
+    const int running = std::min(completed + 1, total);
+    return update(Stage::Sampling, samplingPercentage(completed, total), stepText("Sampling video", running, total), running, total);
 }
 
-std::optional<Nukleus::GenerationProgress> SdCliProgressParser::processLine(const QString &line)
+std::optional<Progress> SdCliProgressParser::processLine(std::string_view line)
 {
     if (m_video) return processVideoLine(line);
-    if (line.contains(QStringLiteral("loading model from"), Qt::CaseInsensitive)) {
-        return update(Nukleus::GenerationProgressStage::LoadingModel, 5, QObject::tr("Loading image generation model…"));
-    }
+    if (mentions(line, "loading model from")) return update(Stage::LoadingModel, 5, "Loading image generation model…");
     // Printed just before the first step, once sampling has started: step 1 is running.
-    if (m_samplingStarted && m_samplingSteps > 0
-        && line.contains(QStringLiteral("sampling using"), Qt::CaseInsensitive)) {
-        return update(Nukleus::GenerationProgressStage::Sampling, 15,
-                      QObject::tr("Sampling %1 / %2").arg(1).arg(m_samplingSteps), 1, m_samplingSteps);
-    }
-    if (line.contains(QStringLiteral("generate_image"), Qt::CaseInsensitive)
-        || line.contains(QStringLiteral("sampling using"), Qt::CaseInsensitive)) {
-        return update(Nukleus::GenerationProgressStage::Starting, 10, QObject::tr("Starting image generation…"));
-    }
-    if (line.contains(QStringLiteral("generating image:"), Qt::CaseInsensitive)) {
+    if (m_samplingStarted && m_samplingSteps > 0 && mentions(line, "sampling using"))
+        return update(Stage::Sampling, 15, stepText("Sampling", 1, m_samplingSteps), 1, m_samplingSteps);
+    if (mentions(line, "generate_image") || mentions(line, "sampling using"))
+        return update(Stage::Starting, 10, "Starting image generation…");
+    if (mentions(line, "generating image:")) {
         m_samplingStarted = true;
-        return update(Nukleus::GenerationProgressStage::Sampling, 15, QObject::tr("Sampling image…"));
+        return update(Stage::Sampling, 15, "Sampling image…");
     }
-    if (line.contains(QStringLiteral("sampling completed"), Qt::CaseInsensitive)) {
-        return update(Nukleus::GenerationProgressStage::Sampling,
-                      90,
-                      QObject::tr("Sampling %1 / %2").arg(m_samplingSteps).arg(m_samplingSteps),
-                      m_samplingSteps,
-                      m_samplingSteps);
-    }
-    // Match "decoding 1 latents" only: sd-cli also prints "using VAE for encoding / decoding"
-    // while loading, which must not jump to the decoding stage before sampling.
-    static const QRegularExpression decodingLatents(QStringLiteral("\\bdecoding \\d+ latents?\\b"),
-                                                    QRegularExpression::CaseInsensitiveOption);
-    if (decodingLatents.match(line).hasMatch()
-        || line.contains(QStringLiteral("decode_first_stage"), Qt::CaseInsensitive)) {
-        return update(Nukleus::GenerationProgressStage::Decoding, 94, QObject::tr("Decoding image…"));
-    }
-    if (line.contains(QStringLiteral("save result image"), Qt::CaseInsensitive)) {
-        return update(Nukleus::GenerationProgressStage::Saving, 99, QObject::tr("Saving image…"));
-    }
-
-    static const QRegularExpression samplingCounter(QStringLiteral("\\b(\\d+)\\s*/\\s*(\\d+)\\b"));
-    return samplingProgress(samplingCounter.match(line));
+    if (mentions(line, "sampling completed"))
+        return update(Stage::Sampling, 90, stepText("Sampling", m_samplingSteps, m_samplingSteps), m_samplingSteps, m_samplingSteps);
+    // Not any "decoding": sd-cli also prints "using VAE for encoding / decoding" while loading, which must not
+    // jump to the decoding stage before sampling.
+    if (mentionsLatentDecoding(line) || mentions(line, "decode_first_stage"))
+        return update(Stage::Decoding, 94, "Decoding image…");
+    if (mentions(line, "save result image")) return update(Stage::Saving, 99, "Saving image…");
+    return samplingProgress(findStepCounter(line));
 }
 
-std::optional<Nukleus::GenerationProgress> SdCliProgressParser::processPartialLine(const QString &text)
+std::optional<Progress> SdCliProgressParser::processPartialLine(std::string_view text)
 {
-    // sd-cli redraws its bar as "\r  |===>   | 19/20 - 1.23s/it" and only ends the line after the
-    // last step, so a counter is complete before its terminator arrives. Require the " -" that
-    // follows it, so a number cut in half by a read is never taken.
-    static const QRegularExpression completeCounter(QStringLiteral("\\b(\\d+)\\s*/\\s*(\\d+)\\s+-"));
-    return m_video ? videoSamplingProgress(completeCounter.match(text)) : samplingProgress(completeCounter.match(text));
+    // sd-cli redraws its bar as "\r  |===>   | 19/20 - 1.23s/it" and only ends the line after the last step, so a
+    // counter is complete before its terminator arrives.
+    const auto counter = findCompleteStepCounter(text);
+    return m_video ? videoSamplingProgress(counter) : samplingProgress(counter);
 }
 
-std::optional<Nukleus::GenerationProgress> SdCliProgressParser::samplingProgress(const QRegularExpressionMatch &match)
+std::optional<Progress> SdCliProgressParser::samplingProgress(const Counter &counter)
 {
-    if (!m_samplingStarted || m_samplingSteps <= 0 || !match.hasMatch()) {
-        return std::nullopt;
-    }
-
-    const int completedSteps = match.captured(1).toInt();
-    const int totalSteps = match.captured(2).toInt();
-    if (completedSteps < 0 || completedSteps > totalSteps || totalSteps != m_samplingSteps) {
-        return std::nullopt;
-    }
-
-    // sd-cli counts completed steps; clients show the step being sampled, so the last step
-    // reads N / N while it runs. The percentage follows completed steps.
-    const int runningStep = std::min(completedSteps + 1, totalSteps);
-    const int percentage = 15 + (completedSteps * 75 + totalSteps / 2) / totalSteps;
-    return update(Nukleus::GenerationProgressStage::Sampling,
-                  percentage,
-                  QObject::tr("Sampling %1 / %2").arg(runningStep).arg(totalSteps),
-                  runningStep,
-                  totalSteps);
+    if (!m_samplingStarted || m_samplingSteps <= 0 || !counter) return std::nullopt;
+    const auto [completed, total] = *counter;
+    if (completed > total || total != m_samplingSteps) return std::nullopt;
+    // sd-cli counts completed steps; clients show the step being sampled, so the last step reads N / N while it
+    // runs. The percentage follows completed steps.
+    const int running = std::min(completed + 1, total);
+    return update(Stage::Sampling, samplingPercentage(completed, total), stepText("Sampling", running, total), running, total);
 }
 
-std::optional<Nukleus::GenerationProgress> SdCliProgressParser::complete()
+std::optional<Progress> SdCliProgressParser::complete()
 {
     if (m_postProcessed) return std::nullopt;
-    return update(Nukleus::GenerationProgressStage::Complete, 100,
-                  m_video ? QObject::tr("Animation complete") : QObject::tr("Generation complete"));
+    return update(Stage::Complete, 100, m_video ? "Animation complete" : "Generation complete");
 }
 
-std::optional<Nukleus::GenerationProgress> SdCliProgressParser::failed()
+std::optional<Progress> SdCliProgressParser::failed()
 {
-    return update(Nukleus::GenerationProgressStage::Failed, m_percentage,
-                  m_video ? QObject::tr("Animation failed") : QObject::tr("Generation failed"));
+    return update(Stage::Failed, m_percentage, m_video ? "Animation failed" : "Generation failed");
 }
 
-std::optional<Nukleus::GenerationProgress> SdCliProgressParser::update(Nukleus::GenerationProgressStage stage,
-                                                                int percentage,
-                                                                const QString &statusText,
-                                                                std::optional<int> currentStep,
-                                                                std::optional<int> totalSteps)
+std::optional<Progress> SdCliProgressParser::update(ProgressStage stage, int percentage, std::string statusText,
+                                                    std::optional<int> currentStep, std::optional<int> totalSteps)
 {
-    if (stage != Nukleus::GenerationProgressStage::Failed && m_hasProgress && percentage < m_percentage) {
-        return std::nullopt;
-    }
+    if (stage != Stage::Failed && percentage < m_percentage) return std::nullopt;
     percentage = std::max(percentage, m_percentage);
     // A counter read early from a partial line arrives again when its line ends.
-    if (m_hasProgress && stage == m_stage && percentage == m_percentage
-        && (currentStep == std::nullopt || currentStep == m_currentStep)) {
-        return std::nullopt;
-    }
+    if (stage == m_stage && percentage == m_percentage && (!currentStep || currentStep == m_currentStep)) return std::nullopt;
     // The running step only moves forward.
-    if (currentStep && m_currentStep && stage == m_stage && *currentStep < *m_currentStep) {
-        return std::nullopt;
-    }
-
-    m_currentStep = currentStep ? currentStep : m_currentStep;
+    if (currentStep && m_currentStep && stage == m_stage && *currentStep < *m_currentStep) return std::nullopt;
+    if (currentStep) m_currentStep = currentStep;
     m_stage = stage;
     m_percentage = percentage;
-    m_hasProgress = true;
-    return Nukleus::GenerationProgress{stage, currentStep, totalSteps, percentage, statusText};
+    return Progress{stage, currentStep, totalSteps, percentage, std::move(statusText)};
 }
+} // namespace nukleus

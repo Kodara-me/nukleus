@@ -1,1102 +1,970 @@
 #include "ModelCatalog.h"
 
-#include "HardLink.h"
-#include "ServicePaths.h"
-#include <nukleus/ModelOptions.h>
+#include "Log.h"
 
-#include <QCoreApplication>
-#include <QDebug>
-#include <QDir>
-#include <QFile>
-#include <QFileInfo>
-#include <QJsonDocument>
-#include <QJsonObject>
-#include <QNetworkAccessManager>
-#include <QNetworkReply>
-#include <QNetworkRequest>
-#include <QPointer>
-#include <QRegularExpression>
-#include <QSaveFile>
-#include <QSignalBlocker>
-#include <QTimer>
+#include <nukleus/protocol/Text.h>
 
 #include <algorithm>
+
+namespace nukleus
+{
+namespace fs = std::filesystem;
 
 namespace
 {
 constexpr int MaximumRedirects = 8;
+constexpr std::string_view TrainedLoraStagingSuffix = ".training.part";
+constexpr std::string_view RoutingFileName = "model-routing.json";
 
-bool isSafeFileName(const QString &fileName)
+bool fail(std::string *error, std::string message)
 {
-    return !fileName.isEmpty() && fileName != QStringLiteral(".") && fileName != QStringLiteral("..")
-           && QFileInfo(fileName).fileName() == fileName && !fileName.contains(QLatin1Char('\0'));
+    if (error) *error = std::move(message);
+    return false;
 }
 
-QStringList extensionsFor(ModelCategory category)
+bool contains(const StringList &list, std::string_view value) { return std::ranges::find(list, value) != list.end(); }
+
+bool isSafeFileName(std::string_view name)
 {
+#ifdef _WIN32
+    constexpr std::string_view Forbidden("/\\:\0", 4);
+#else
+    constexpr std::string_view Forbidden("/\0", 2);
+#endif
+    return !name.empty() && name != "." && name != ".." && name.find_first_of(Forbidden) == std::string_view::npos;
+}
+
+const StringList &extensionsFor(ModelCategory category)
+{
+    static const StringList any{"safetensors", "ckpt", "gguf"};
+    static const StringList animation{"safetensors", "gguf"};
+    static const StringList gguf{"gguf"};
     switch (category) {
     case ModelCategory::Companion:
-    case ModelCategory::ImageGeneration:
-        return {QStringLiteral("safetensors"), QStringLiteral("ckpt"), QStringLiteral("gguf")};
-    case ModelCategory::Animation:
-        return {QStringLiteral("safetensors"), QStringLiteral("gguf")};
+    case ModelCategory::ImageGeneration: return any;
+    case ModelCategory::Animation: return animation;
     case ModelCategory::Upscaler:
-    case ModelCategory::LlmChat:
-        return {QStringLiteral("gguf")};
+    case ModelCategory::LlmChat: break;
     }
-    return {};
+    return gguf;
+}
+
+bool acceptsFileName(ModelCategory category, std::string_view name)
+{
+    return isSafeFileName(name) && contains(extensionsFor(category), files::suffix(name));
 }
 
 // Roles of the files attached to one model of the category (companionUrls / companionFiles).
-QStringList attachmentRoles(ModelCategory category)
+const StringList &attachmentRoles(ModelCategory category)
 {
+    static const StringList image{"vae", "clip-l", "clip-g", "llm", "mmproj"};
+    static const StringList animation{"high-noise", "lora-low-noise", "lora-high-noise"};
+    static const StringList llm{"mmproj"};
+    static const StringList none;
     switch (category) {
-    case ModelCategory::ImageGeneration: return {"vae", "clip-l", "clip-g", "llm", "mmproj"};
-    case ModelCategory::Animation: return {"high-noise", "lora-low-noise", "lora-high-noise"};
-    case ModelCategory::LlmChat: return {"mmproj"};
+    case ModelCategory::ImageGeneration: return image;
+    case ModelCategory::Animation: return animation;
+    case ModelCategory::LlmChat: return llm;
     case ModelCategory::Upscaler:
-    case ModelCategory::Companion: return {};
+    case ModelCategory::Companion: break;
     }
-    return {};
+    return none;
+}
+
+// The role of the single companion earlier versions attached (companionUrl / companionFileName).
+std::string legacyCompanionRole(ModelCategory category)
+{
+    if (category == ModelCategory::LlmChat) return "mmproj";
+    return category == ModelCategory::ImageGeneration ? "vae" : "";
 }
 
 // Both LoRA stages share one directory, so that a single --lora-model-dir serves them.
-QString attachmentDirectory(const QString &role)
+std::string attachmentDirectory(const std::string &role) { return role.starts_with("lora-") ? "lora" : role; }
+
+bool hasNoClassification(ModelCategory category)
 {
-    return role.startsWith(QStringLiteral("lora-")) ? QStringLiteral("lora") : role;
+    return category == ModelCategory::Upscaler || category == ModelCategory::Companion;
 }
 
-bool isAnimationSourceFile(const QString &fileName)
+// The reason a companion file cannot have that subtype, or an empty text.
+std::string subtypeFormatError(const std::string &fileName, const std::string &subtype)
 {
-    const auto suffix = QFileInfo(fileName).suffix().toLower();
-    return suffix == QStringLiteral("gguf") || suffix == QStringLiteral("safetensors");
-}
-
-// sd-cli resolves <lora:name:weight> to a file in the companion directory by base name.
-// Keep that unambiguous: a LoRA base name cannot break the tag syntax, and no other
-// companion shares a base name (ignoring case) with a LoRA. selfFileName is excluded.
-QString loraNameError(const QString &fileName, const QString &subtype, const QList<ModelInfo> &companions, const QString &selfFileName)
-{
-    const auto baseName = QFileInfo(fileName).completeBaseName();
-    const bool isLora = subtype == QStringLiteral("lora");
-    if (isLora && baseName.contains(QRegularExpression(QStringLiteral("[<>:|]"))))
-        return QCoreApplication::translate("ModelCatalog", "LoRA companion file names cannot contain <, >, : or |");
-    for (const auto &other : companions) {
-        if (other.fileName == selfFileName) continue;
-        if (QFileInfo(other.fileName).completeBaseName().compare(baseName, Qt::CaseInsensitive) != 0) continue;
-        if (isLora || other.recommendedOptions.value(QStringLiteral("subtype")) == QStringLiteral("lora"))
-            return QCoreApplication::translate("ModelCatalog", "A LoRA companion cannot share its file name, ignoring case and extension, with another companion");
-    }
+    const auto suffix = files::suffix(fileName);
+    if (subtype == "mmproj" && suffix != "gguf") return "MMPROJ companions require GGUF files";
+    if (suffix == "gguf" || suffix == "safetensors") return {};
+    if (subtype == "t5xxl") return "T5-XXL companions require GGUF or safetensors files";
+    if (subtype == "controlnet") return "ControlNet companions require GGUF or safetensors files";
+    if (subtype == "lora") return "LoRA companions require GGUF or safetensors files";
     return {};
 }
 
-bool isHuggingFaceHost(const QString &host)
+// sd-cli resolves <lora:name:weight> to a file in the companion directory by base name. Keep that unambiguous: a
+// LoRA base name cannot break the tag syntax, and no other companion shares a base name (ignoring case) with a
+// LoRA. The file itself is left out of the comparison. Returns the reason of a refusal, or an empty text.
+std::string loraNameError(const std::string &fileName, const std::string &subtype, const std::vector<ModelInfo> &companions,
+                          std::string_view self)
 {
-    return host.compare(QStringLiteral("huggingface.co"), Qt::CaseInsensitive) == 0
-           || host.compare(QStringLiteral("www.huggingface.co"), Qt::CaseInsensitive) == 0;
+    const auto name = files::baseName(fileName);
+    const bool isLora = subtype == "lora";
+    if (isLora && name.find_first_of("<>:|") != std::string::npos)
+        return "LoRA companion file names cannot contain <, >, : or |";
+    for (const auto &other : companions)
+        if (other.fileName != self && text::equalsIgnoringCase(files::baseName(other.fileName), name)
+            && (isLora || other.option("subtype") == "lora"))
+            return "A LoRA companion cannot share its file name, ignoring case and extension, with another companion";
+    return {};
 }
 
-QUrl normalizedModelUrl(const QUrl &url)
+// A Hugging Face page address names the file it shows.
+Url normalizedModelUrl(Url url)
 {
-    if (!isHuggingFaceHost(url.host())) return url;
-
-    const QStringList path = url.path(QUrl::FullyDecoded).split(QLatin1Char('/'), Qt::SkipEmptyParts);
-    if (path.size() >= 5 && path.at(2) == QStringLiteral("blob")) {
-        QUrl normalized = url;
-        QStringList normalizedPath = path;
-        normalizedPath[2] = QStringLiteral("resolve");
-        normalized.setPath(QLatin1Char('/') + normalizedPath.join(QLatin1Char('/')));
-        return normalized;
+    const bool huggingFace = url.host == "huggingface.co" || url.host == "www.huggingface.co";
+    auto parts = text::split(url.path, '/');
+    std::erase(parts, std::string());
+    if (huggingFace && parts.size() >= 5 && parts[2] == "blob") {
+        parts[2] = "resolve";
+        url.path = "/" + text::join(parts, "/");
     }
     return url;
 }
 
-// Keeps each exclusive LLM role on at most one entry: the one being saved wins.
-void releaseExclusiveLlmRoles(QJsonObject &metadata, const QString &fileName, const QJsonObject &options)
+bool acceptsUrl(const Url &url)
 {
-    for (const auto &role : Nukleus::Protocol::exclusiveLlmRoles()) {
-        if (!options.value(role).toBool()) continue;
-        for (auto it = metadata.begin(); it != metadata.end(); ++it) {
-            if (it.key() == fileName || !it.value().isObject()) continue;
-            auto entry = it.value().toObject();
-            auto recommended = entry.value("recommendedOptions").toObject();
-            if (!recommended.value(role).toBool()) continue;
-            recommended.insert(role, false);
-            entry.insert("recommendedOptions", recommended);
-            it.value() = entry;
-        }
-    }
-}
+    return url.scheme == "https" && !url.host.empty() && url.userInfo.empty() && !url.fragment && isSafeFileName(url.fileName());
 }
 
-struct ModelCatalog::InstallJob
+bool acceptsSource(const Url &url, bool allowLocalFiles)
 {
-    ModelInstallRequest request;
-    QString fileName;
-    QString finalPath;
-    struct File {
-        QString role;
-        QUrl url;
-        QString relativeName;
-        QString finalPath;
-        QString partPath;
+    if (url.isLocalFile())
+        return allowLocalFiles && url.host.empty() && url.userInfo.empty() && !url.query && !url.fragment
+            && files::isReadableFile(url.localPath());
+    const bool loopback = url.scheme == "http" && url.host == "127.0.0.1" && url.userInfo.empty() && !url.fragment && url.port > 0;
+    return (allowLocalFiles && loopback) || acceptsUrl(url);
+}
+
+bool acceptsRedirect(const Url &url)
+{
+    return url.scheme == "https" && !url.host.empty() && url.userInfo.empty() && !url.fragment;
+}
+
+// Keeps each exclusive LLM role on at most one entry: the one being saved wins.
+void releaseExclusiveLlmRoles(Json &metadata, const std::string &fileName, const Json &options)
+{
+    for (const auto &role : exclusiveLlmRoles()) {
+        if (!json::toBool(json::member(options, role))) continue;
+        for (auto &[name, entry] : metadata.items())
+            if (name != fileName && json::toBool(json::member(json::member(entry, "recommendedOptions"), role)))
+                entry["recommendedOptions"][role] = false;
+    }
+}
+
+StringList entryNames(const files::Path &directory)
+{
+    StringList names;
+    std::error_code error;
+    for (auto entry = fs::directory_iterator(directory, error); !error && entry != fs::directory_iterator(); entry.increment(error))
+        names.push_back(files::toUtf8(entry->path().filename()));
+    std::ranges::sort(names);
+    return names;
+}
+} // namespace
+
+std::string ModelInfo::attachedFile(std::string_view role) const
+{
+    const auto relative = json::toString(json::member(companionFiles, role));
+    return relative.empty() ? std::string() : files::toUtf8(files::fromUtf8(filePath).parent_path() / files::fromUtf8(relative));
+}
+
+struct ModelCatalog::Install
+{
+    struct File
+    {
+        std::string role;
+        Url url;
+        std::string relativeName;
+        files::Path path;
         bool published = false;
+
+        files::Path part() const
+        {
+            auto result = path;
+            result += ".part";
+            return result;
+        }
     };
-    QList<File> files;
-    qsizetype fileIndex = 0;
-    QJsonObject companionFiles;
-    QString legacyCompanion;
-    std::unique_ptr<QFile> partFile;
-    QPointer<QNetworkReply> reply;
-    qint64 bytesDownloaded = 0;
-    std::optional<qint64> totalBytes;
-    int redirectCount = 0;
+
+    ModelInstallRequest request;
+    std::string fileName;
+    files::Path path;
+    std::vector<File> files;
+    std::size_t index = 0;
+    Json companionFiles = Json::object();
+    std::string legacyCompanion;
+    std::unique_ptr<Download> download;
+    int redirects = 0;
 };
 
-ModelCatalog::ModelCatalog(QObject *parent)
-    : ModelCatalog({}, false, parent)
+ModelCatalog::ModelCatalog(boost::asio::io_context &context, files::Path modelsPath, files::Path catalogPath, Events events)
+    : m_context(context), m_modelsPath(files::absolute(modelsPath)),
+      m_catalogPath(catalogPath.empty() ? files::Path() : files::absolute(catalogPath)), m_events(std::move(events)),
+      m_installStart(context)
 {
 }
 
-ModelCatalog::ModelCatalog(QString rootPathOverride, bool allowInsecureTestUrls, QObject *parent)
-    : QObject(parent)
-    , m_allowInsecureTestUrls(allowInsecureTestUrls)
-    , m_networkManager(new QNetworkAccessManager(this))
+ModelCatalog::~ModelCatalog()
 {
-    qRegisterMetaType<ModelInstallProgress>();
-    if (!rootPathOverride.isEmpty()) m_rootPathOverride = QDir::cleanPath(rootPathOverride);
+    if (m_install) abandonInstall();
 }
 
-ModelCatalog::ModelCatalog(QString modelsPath, QString catalogPath, bool allowInsecureTestUrls, QObject *parent)
-    : ModelCatalog(std::move(modelsPath), allowInsecureTestUrls, parent)
+const std::array<ModelCategory, 5> &ModelCatalog::categories()
 {
-    if (!catalogPath.isEmpty()) m_catalogPath = QDir::cleanPath(catalogPath);
+    static constexpr std::array all{ModelCategory::ImageGeneration, ModelCategory::Upscaler, ModelCategory::LlmChat,
+                                    ModelCategory::Companion, ModelCategory::Animation};
+    return all;
 }
 
-ModelCatalog::~ModelCatalog() = default;
-
-QList<ModelCategory> ModelCatalog::categories()
-{
-    return {ModelCategory::ImageGeneration, ModelCategory::Upscaler, ModelCategory::LlmChat, ModelCategory::Companion,
-            ModelCategory::Animation};
-}
-
-QString ModelCatalog::categoryName(ModelCategory category)
+std::string_view ModelCatalog::categoryName(ModelCategory category)
 {
     switch (category) {
-    case ModelCategory::ImageGeneration: return QStringLiteral("image-generation");
-    case ModelCategory::Upscaler: return QStringLiteral("upscaler");
-    case ModelCategory::LlmChat: return QStringLiteral("llm-chat");
-    case ModelCategory::Companion: return QStringLiteral("companion");
-    case ModelCategory::Animation: return QStringLiteral("animation");
+    case ModelCategory::ImageGeneration: return "image-generation";
+    case ModelCategory::Upscaler: return "upscaler";
+    case ModelCategory::LlmChat: return "llm-chat";
+    case ModelCategory::Companion: return "companion";
+    case ModelCategory::Animation: return "animation";
     }
     return {};
 }
 
-QString ModelCatalog::companionRole(ModelCategory category)
+std::optional<ModelCategory> ModelCatalog::categoryFromName(std::string_view name)
 {
-    switch (category) {
-    case ModelCategory::LlmChat: return QStringLiteral("mmproj");
-    case ModelCategory::ImageGeneration: return QStringLiteral("vae");
-    case ModelCategory::Animation:
-    case ModelCategory::Companion:
-    case ModelCategory::Upscaler: return {};
-    }
-    return {};
-}
-
-std::optional<ModelCategory> ModelCatalog::categoryFromName(const QString &name)
-{
-    for (const ModelCategory category : categories()) {
+    for (const auto category : categories())
         if (name == categoryName(category)) return category;
-    }
     return std::nullopt;
 }
 
-QList<ModelInfo> ModelCatalog::models(ModelCategory category) const
+std::optional<ModelCategory> ModelCatalog::categoryOf(std::string_view id)
 {
-    QList<ModelInfo> models;
-    QDir directory(directoryPath(category));
-    const QJsonObject metadata = readMetadata(category).value_or(QJsonObject{});
+    const auto separator = id.find(':');
+    if (separator == std::string_view::npos || separator + 1 == id.size()) return std::nullopt;
+    return categoryFromName(id.substr(0, separator));
+}
+
+std::vector<ModelInfo> ModelCatalog::models(ModelCategory category) const
+{
+    const auto folder = directory(category);
+    const Json metadata = readMetadata(category).value_or(Json::object());
     const bool animation = category == ModelCategory::Animation;
-    QList<QFileInfo> primaries = directory.entryInfoList(QDir::Files | QDir::Readable, QDir::Name);
-    QList<ModelInfo> companions;
+    const bool image = category == ModelCategory::ImageGeneration;
+    StringList primaries;
+    for (const auto &name : entryNames(folder))
+        if (!name.starts_with('.') && files::isReadableFile(folder / files::fromUtf8(name))) primaries.push_back(name);
+    std::vector<ModelInfo> companions;
     if (animation) {
         // An animation model stays listed when its primary file is gone, so that it is reported missing.
-        for (auto it = metadata.begin(); it != metadata.end(); ++it)
-            if (it.value().isObject() && acceptsFileName(category, it.key()) && !QFileInfo(directory.filePath(it.key())).isFile())
-                primaries.append(QFileInfo(directory.filePath(it.key())));
-        companions = this->models(ModelCategory::Companion);
+        for (const auto &[name, entry] : metadata.items())
+            if (entry.is_object() && acceptsFileName(category, name) && !files::isFile(folder / files::fromUtf8(name)))
+                primaries.push_back(name);
+        companions = models(ModelCategory::Companion);
     }
-    for (const QFileInfo &fileInfo : primaries) {
-        if (!acceptsFileName(category, fileInfo.fileName())) continue;
-        const QString fileName = fileInfo.fileName();
-        const auto entry = metadata.value(fileName);
-        QStringList missing;
-        if (animation && !fileInfo.isFile()) missing.append(QStringLiteral("primary"));
-        const QString companionFileName = entry.isString() ? entry.toString() : entry.toObject().value("companionFileName").toString();
-        if (!companionFileName.isEmpty() && companionPath(category, fileName, companionFileName).isEmpty()) continue;
-        if (!companionFileName.isEmpty() && !QFileInfo(companionPath(category, fileName, companionFileName)).isFile()) continue;
-        if (entry.toObject().contains("companionFiles") && !entry.toObject().value("companionFiles").isObject()) continue;
-        auto files = entry.toObject().value("companionFiles").toObject();
-        if (!companionFileName.isEmpty()) files.insert(companionRole(category), companionFileName);
-        bool valid = true;
-        const auto roles = category == ModelCategory::ImageGeneration || animation
-            ? attachmentRoles(category) : QStringList{companionRole(category)};
-        for (const auto &role : roles) {
-            if (!files.contains(role)) continue;
-            if (!files.value(role).isString()) { valid = false; break; }
-            const auto path = companionPath(category, fileName, files.value(role).toString());
-            if (path.isEmpty()) { valid = false; break; }
-            if (QFileInfo(path).isFile() && QFileInfo(path).isReadable()) continue;
-            if (!animation) { valid = false; break; }
-            missing.append(role);
+    const auto &roles = attachmentRoles(category);
+    const auto legacyRole = legacyCompanionRole(category);
+    std::vector<ModelInfo> result;
+    for (const auto &fileName : primaries) {
+        if (!acceptsFileName(category, fileName)) continue;
+        const auto path = folder / files::fromUtf8(fileName);
+        // Earlier versions stored the name of the companion alone.
+        const Json &stored = json::member(metadata, fileName);
+        const Json &entry = json::object(stored);
+        ModelInfo model;
+        if (animation && !files::isFile(path)) model.missingFiles.emplace_back("primary");
+        model.companionFileName = json::toString(stored.is_string() ? stored : json::member(entry, "companionFileName"));
+        if (!model.companionFileName.empty()) {
+            const auto companion = companionPath(category, fileName, model.companionFileName);
+            if (companion.empty() || !files::isFile(companion)) continue;
+            model.companionRole = legacyRole;
         }
-        for (auto it = files.begin(); it != files.end(); ++it)
-            if (!roles.contains(it.key())) valid = false;
-        const auto type = entry.toObject().value("modelType").toString(animation ? "diffusion" : "checkpoint");
-        if (!valid || (type != "checkpoint" && type != "diffusion")) continue;
+        if (json::has(entry, "companionFiles") && !json::member(entry, "companionFiles").is_object()) continue;
+        model.companionFiles = json::object(json::member(entry, "companionFiles"));
+        if (!model.companionFileName.empty()) model.companionFiles[legacyRole] = model.companionFileName;
+        bool valid = true;
+        for (const auto &[role, name] : model.companionFiles.items()) {
+            const auto attached = companionPath(category, fileName, json::toString(name));
+            if (!contains(roles, role) || attached.empty()) { valid = false; break; }
+            if (files::isReadableFile(attached)) continue;
+            if (!animation) { valid = false; break; }
+        }
+        if (animation && valid)
+            for (const auto &role : roles)
+                if (json::has(model.companionFiles, role)
+                    && !files::isReadableFile(companionPath(category, fileName, json::toString(model.companionFiles[role]))))
+                    model.missingFiles.push_back(role);
+        model.modelType = json::toString(json::member(entry, "modelType"), animation ? "diffusion" : "checkpoint");
+        if (!valid || (model.modelType != "checkpoint" && model.modelType != "diffusion")) continue;
+        if (category != ModelCategory::Upscaler) model.recommendedOptions = json::object(json::member(entry, "recommendedOptions"));
         if (animation) {
-            const auto options = entry.toObject().value("recommendedOptions").toObject();
-            const auto installed = [&companions](const QString &id, const QString &subtype) {
-                return std::any_of(companions.cbegin(), companions.cend(), [&](const ModelInfo &companion) {
-                    return companion.id == id && companion.recommendedOptions.value("subtype") == subtype;
+            const auto installed = [&companions](const std::string &id, std::string_view subtype) {
+                return std::ranges::any_of(companions, [&](const ModelInfo &companion) {
+                    return companion.id == id && companion.option("subtype") == subtype;
                 });
             };
-            if (!installed(options.value("vaeModelId").toString(), "vae")) missing.append(QStringLiteral("vae"));
-            if (!installed(options.value("textEncoderModelId").toString(), "t5xxl")) missing.append(QStringLiteral("text-encoder"));
+            if (!installed(model.option("vaeModelId"), "vae")) model.missingFiles.emplace_back("vae");
+            if (!installed(model.option("textEncoderModelId"), "t5xxl")) model.missingFiles.emplace_back("text-encoder");
         }
-        QList<Nukleus::PromptStyle> styles;
-        if (category == ModelCategory::ImageGeneration) {
-            styles = entry.toObject().contains("styles")
-                ? Nukleus::Protocol::promptStylesFromJson(entry.toObject().value("styles")).value_or(QList<Nukleus::PromptStyle>{})
-                : Nukleus::Protocol::starterPromptStyles();
-        }
-        const auto displayName = entry.toObject().value("displayName").toString().trimmed();
-        models.append({categoryName(category) + QLatin1Char(':') + fileName,
-                       displayName.isEmpty() ? fileName : displayName, fileName, fileInfo.size(), fileInfo.absoluteFilePath(),
-                       companionFileName, companionFileName.isEmpty() ? QString() : companionRole(category),
-                       category == ModelCategory::Upscaler ? QJsonObject{} : entry.toObject().value("recommendedOptions").toObject(), files, type, category != ModelCategory::Upscaler && category != ModelCategory::Companion && entry.toObject().value("explicitContent").toBool(false), styles, displayName,
-                       entry.toObject().value("mmprojModelId").toString(), missing});
+        if (image)
+            model.styles = json::has(entry, "styles")
+                ? promptStylesFromJson(json::member(entry, "styles")).value_or(std::vector<PromptStyle>())
+                : starterPromptStyles();
+        std::error_code sizeError;
+        const auto size = fs::file_size(path, sizeError);
+        model.fileSize = sizeError ? 0 : static_cast<std::int64_t>(size);
+        model.id = std::string(categoryName(category)) + ":" + fileName;
+        model.fileName = fileName;
+        model.filePath = files::toUtf8(path);
+        model.displayName = text::trimmed(json::toString(json::member(entry, "displayName")));
+        model.name = model.displayName.empty() ? fileName : model.displayName;
+        model.explicitContent = !hasNoClassification(category) && json::toBool(json::member(entry, "explicitContent"));
+        model.mmprojModelId = json::toString(json::member(entry, "mmprojModelId"));
+        result.push_back(std::move(model));
     }
-    std::sort(models.begin(), models.end(), [](const ModelInfo &left, const ModelInfo &right) {
-        return QString::compare(left.fileName, right.fileName, Qt::CaseInsensitive) < 0;
-    });
-    return models;
+    std::ranges::stable_sort(result, {}, [](const ModelInfo &model) { return text::folded(model.fileName); });
+    return result;
 }
 
-std::optional<ModelInfo> ModelCatalog::model(ModelCategory category, const QString &id) const
+std::optional<ModelInfo> ModelCatalog::model(ModelCategory category, std::string_view id) const
 {
-    const QList<ModelInfo> availableModels = models(category);
-    const auto model = std::find_if(availableModels.cbegin(), availableModels.cend(), [&id](const ModelInfo &candidate) {
-        return candidate.id == id;
-    });
-    return model == availableModels.cend() ? std::nullopt : std::optional<ModelInfo>(*model);
+    if (categoryOf(id) != category) return std::nullopt;
+    auto installed = models(category);
+    const auto found = std::ranges::find(installed, id, &ModelInfo::id);
+    return found == installed.end() ? std::nullopt : std::optional(std::move(*found));
 }
 
-std::optional<ModelInfo> ModelCatalog::modelById(const QString &id) const
+std::optional<ModelInfo> ModelCatalog::modelById(std::string_view id) const
 {
-    const qsizetype separator = id.indexOf(QLatin1Char(':'));
-    if (separator <= 0 || separator == id.size() - 1) return std::nullopt;
-    const std::optional<ModelCategory> category = categoryFromName(id.left(separator));
-    if (!category.has_value()) return std::nullopt;
-    return model(*category, id);
+    const auto category = categoryOf(id);
+    return category ? model(*category, id) : std::nullopt;
 }
 
-bool ModelCatalog::remove(const QString &id, QString *errorMessage)
+std::optional<ModelInfo> ModelCatalog::companion(std::string_view id, std::string_view subtype) const
 {
-    if (!protectRouting(id, nullptr, errorMessage)) return false;
-    if (!sharedUses(id).isEmpty()) {
-        if (errorMessage) *errorMessage = tr("This model is assigned to an image-generation or animation model");
-        return false;
-    }
-    if (id.startsWith("companion:") && !readMetadata(ModelCategory::LlmChat)) {
-        if (errorMessage) *errorMessage = tr("Could not read LLM companion assignments");
-        return false;
-    }
-    if (m_activeInstall && m_activeInstall->request.mmprojModelId == id) {
-        if (errorMessage) *errorMessage = tr("This companion is being assigned to an installed model");
-        return false;
-    }
-    for (const auto& model : models(ModelCategory::LlmChat))
-        if (model.mmprojModelId == id) { if (errorMessage) *errorMessage = tr("This companion is assigned to an LLM model"); return false; }
-    const std::optional<ModelInfo> modelInfo = modelById(id);
-    if (!modelInfo.has_value()) {
-        if (errorMessage) *errorMessage = tr("The requested model is not installed");
-        return false;
-    }
-    if (m_activeInstall && m_activeInstall->finalPath == modelInfo->filePath) {
-        if (errorMessage) *errorMessage = tr("Companion files are currently being installed for this model");
-        return false;
-    }
-    const ModelCategory category = *categoryFromName(id.left(id.indexOf(QLatin1Char(':'))));
+    auto found = model(ModelCategory::Companion, id);
+    return found && found->option("subtype") == subtype ? std::move(found) : std::nullopt;
+}
+
+bool ModelCatalog::isLlmProjector(std::string_view id) const
+{
+    return std::ranges::any_of(models(ModelCategory::LlmChat), [id](const ModelInfo &llm) { return llm.mmprojModelId == id; });
+}
+
+bool ModelCatalog::remove(const std::string &id, std::string *error)
+{
+    if (!protectRouting(id, nullptr, error)) return false;
+    if (!sharedUses(id).empty()) return fail(error, "This model is assigned to an image-generation or animation model");
+    if (id.starts_with("companion:") && !readMetadata(ModelCategory::LlmChat))
+        return fail(error, "Could not read LLM companion assignments");
+    if (m_install && m_install->request.mmprojModelId == id)
+        return fail(error, "This companion is being assigned to an installed model");
+    if (isLlmProjector(id)) return fail(error, "This companion is assigned to an LLM model");
+    const auto info = modelById(id);
+    if (!info) return fail(error, "The requested model is not installed");
+    const auto path = files::fromUtf8(info->filePath);
+    if (m_install && m_install->path == path) return fail(error, "Companion files are currently being installed for this model");
+    const auto category = *categoryOf(id);
     auto metadata = readMetadata(category);
-    if (!metadata) { if (errorMessage) *errorMessage = tr("Could not read model metadata"); return false; }
-    const auto previous = *metadata;
-    metadata->remove(modelInfo->fileName);
-    if (!writeMetadata(category, *metadata)) { if (errorMessage) *errorMessage = tr("Could not update model metadata"); return false; }
-    if (QFileInfo::exists(modelInfo->filePath) && !QFile::remove(modelInfo->filePath)) {
+    if (!metadata) return fail(error, "Could not read model metadata");
+    const Json previous = *metadata;
+    metadata->erase(info->fileName);
+    if (!writeMetadata(category, *metadata)) return fail(error, "Could not update model metadata");
+    if (files::exists(path) && !files::remove(path)) {
         writeMetadata(category, previous);
-        if (errorMessage) *errorMessage = tr("Could not remove the model");
-        return false;
+        return fail(error, "Could not remove the model");
     }
-    for (const auto &name : modelInfo->companionFiles)
-        QFile::remove(companionPath(category, modelInfo->fileName, name.toString()));
+    for (const auto &name : info->companionFiles) files::remove(companionPath(category, info->fileName, json::toString(name)));
     return true;
 }
 
-bool ModelCatalog::install(const ModelInstallRequest &request, QString *errorMessage)
+bool ModelCatalog::removeCompanion(const std::string &id, const std::string &role, std::string *error)
 {
-    const auto fail = [&](const QString &message) { if (errorMessage) *errorMessage = message; return false; };
-    if (isInstalling()) return fail(tr("Another model installation is in progress"));
-    if (request.installId.isEmpty()) return fail(tr("An installation ID is required"));
-    if ((request.existingModelId.isEmpty() && !request.displayName)
-        || (request.displayName && (request.displayName->trimmed().isEmpty() || request.displayName->size() > 256)))
-        return fail(tr("A display name of 1–256 characters is required"));
-    if (!validateMmproj(request.category, request.mmprojModelId, errorMessage)) return false;
-    if (request.recommendedOptions && !validateImageReferences(request.category, *request.recommendedOptions, errorMessage)) return false;
-    if (!request.existingModelId.isEmpty() && request.recommendedOptions
-        && !protectRouting(request.existingModelId, &*request.recommendedOptions, errorMessage)) return false;
-    if ((request.category == ModelCategory::Upscaler || request.category == ModelCategory::Companion) && request.explicitContent.value_or(false))
-        return fail(tr("This category has no explicit-content setting"));
-    if (request.category == ModelCategory::LlmChat && request.companionUrl)
-        return fail(tr("Select an installed MMPROJ companion instead of a URL"));
-    const bool keepsType = request.modelType.isEmpty() && !request.existingModelId.isEmpty();
-    if (request.modelType != "checkpoint" && request.modelType != "diffusion" && !keepsType) return fail(tr("Invalid model type"));
-    const bool image = request.category == ModelCategory::ImageGeneration;
-    const bool animation = request.category == ModelCategory::Animation;
-    if (animation && request.modelType != "diffusion" && !keepsType) return fail(tr("Animation models are diffusion models"));
-    if (!image && !animation && ((request.modelType != "checkpoint" && !keepsType) || !request.companionUrls.isEmpty()))
-        return fail(tr("CLIP/VAE files and diffusion models require an image model category"));
-    if (animation && request.existingModelId.isEmpty() && !request.recommendedOptions)
-        return fail(tr("Animation models require a VAE and a T5-XXL text encoder companion"));
-    if (request.recommendedOptions && !Nukleus::Protocol::validateModelOptions(categoryName(request.category), *request.recommendedOptions, errorMessage)) return false;
-    const auto acceptsSource = [&](const QUrl& url) {
-        if (url.isLocalFile()) {
-            const QFileInfo file(url.toLocalFile());
-            return request.allowLocalFiles && url.host().isEmpty() && url.userInfo().isEmpty()
-                && !url.hasQuery() && !url.hasFragment() && file.isFile() && file.isReadable();
-        }
-        if (request.allowLocalFiles && url.scheme() == "http" && url.host() == "127.0.0.1"
-            && url.userInfo().isEmpty() && !url.hasFragment() && url.port() > 0) return true;
-        return acceptsUrl(url);
+    const auto info = modelById(id);
+    if (!info || !json::has(info->companionFiles, role)) return fail(error, "The requested companion is not installed");
+    if (m_install && m_install->path == files::fromUtf8(info->filePath))
+        return fail(error, "Companion files are currently being installed for this model");
+    const auto category = *categoryOf(id);
+    auto metadata = readMetadata(category);
+    if (!metadata) return fail(error, "Could not read model metadata");
+    const Json previous = *metadata;
+    const auto name = json::toString(json::member(info->companionFiles, role));
+    const auto path = companionPath(category, info->fileName, name);
+    if (path.empty()) return fail(error, "Invalid companion path");
+    auto remaining = info->companionFiles;
+    remaining.erase(role);
+    Json entry = json::object(json::member(*metadata, info->fileName));
+    entry["companionFiles"] = remaining;
+    if (role == info->companionRole) entry.erase("companionFileName");
+    (*metadata)[info->fileName] = std::move(entry);
+    if (!writeMetadata(category, *metadata)) return fail(error, "Could not update model metadata");
+    const bool shared = std::ranges::any_of(remaining, [&name](const Json &value) { return json::toString(value) == name; });
+    if (!shared && files::exists(path) && !files::remove(path))
+        return fail(error, writeMetadata(category, previous) ? "Could not remove the companion file"
+                                                             : "Could not remove companion or restore model metadata");
+    return true;
+}
+
+bool ModelCatalog::install(const ModelInstallRequest &request, std::string *error)
+{
+    const auto category = request.category;
+    const bool attaching = !request.existingModelId.empty();
+    const bool image = category == ModelCategory::ImageGeneration;
+    const bool animation = category == ModelCategory::Animation;
+    if (isInstalling()) return fail(error, "Another model installation is in progress");
+    if (request.installId.empty()) return fail(error, "An installation ID is required");
+    if (request.displayName ? text::isBlank(*request.displayName) || text::length(*request.displayName) > 256 : !attaching)
+        return fail(error, "A display name of 1–256 characters is required");
+    if (!validateMmproj(category, request.mmprojModelId, error)) return false;
+    if (request.recommendedOptions && !validateSharedReferences(category, *request.recommendedOptions, error)) return false;
+    if (attaching && request.recommendedOptions && !protectRouting(request.existingModelId, &*request.recommendedOptions, error))
+        return false;
+    if (hasNoClassification(category) && request.explicitContent.value_or(false))
+        return fail(error, "This category has no explicit-content setting");
+    if (category == ModelCategory::LlmChat && request.companionUrl)
+        return fail(error, "Select an installed MMPROJ companion instead of a URL");
+    const bool keepsType = request.modelType.empty() && attaching;
+    if (request.modelType != "checkpoint" && request.modelType != "diffusion" && !keepsType)
+        return fail(error, "Invalid model type");
+    if (animation && request.modelType != "diffusion" && !keepsType)
+        return fail(error, "Animation models are diffusion models");
+    if (!image && !animation && ((request.modelType != "checkpoint" && !keepsType) || !request.companionUrls.empty()))
+        return fail(error, "CLIP/VAE files and diffusion models require an image model category");
+    if (animation && !attaching && !request.recommendedOptions)
+        return fail(error, "Animation models require a VAE and a T5-XXL text encoder companion");
+    if (request.recommendedOptions && !validateModelOptions(categoryName(category), *request.recommendedOptions, error)) return false;
+    const auto metadata = readMetadata(category);
+    if (!metadata) return fail(error, "Could not read model metadata");
+
+    auto install = std::make_unique<Install>();
+    install->request = request;
+    if (attaching) {
+        if (categoryOf(request.existingModelId) != category)
+            return fail(error, "Attach companions using the model's original category");
+        const auto existing = model(category, request.existingModelId);
+        if (!existing) return fail(error, "The requested model is not installed");
+        install->fileName = existing->fileName;
+        install->path = files::fromUtf8(existing->filePath);
+        install->companionFiles = existing->companionFiles;
+        install->legacyCompanion = existing->companionFileName;
+        if (keepsType) install->request.modelType = existing->modelType;
+    } else if (!addPrimaryFile(*install, *metadata, error)) {
+        return false;
+    }
+    if (!addAttachedFiles(*install, error)) return false;
+    m_install = std::move(install);
+    // The caller hears of the acceptance before any event.
+    m_installStart.start(std::chrono::milliseconds(0), [this] { startNextFile(); });
+    return true;
+}
+
+bool ModelCatalog::addPrimaryFile(Install &install, const Json &metadata, std::string *error) const
+{
+    const auto &request = install.request;
+    const auto category = request.category;
+    const auto parsed = Url::parse(request.url);
+    const auto url = parsed ? normalizedModelUrl(*parsed) : Url();
+    if (!parsed || !acceptsSource(url, request.allowLocalFiles))
+        return fail(error, "Choose a readable local model file or an HTTPS model URL");
+    const auto original = url.fileName();
+    install.fileName = original;
+    const auto subtype = json::toString(json::member(request.recommendedOptions.value_or(defaultModelOptions("companion")), "subtype"));
+    if (category == ModelCategory::Companion)
+        if (auto reason = subtypeFormatError(original, subtype); !reason.empty()) return fail(error, std::move(reason));
+    if (!acceptsFileName(category, original)) return fail(error, "The URL filename is not supported for this model category");
+    const auto folder = directory(category);
+    const auto taken = [&](const std::string &name) {
+        const auto path = folder / files::fromUtf8(name);
+        return files::exists(path) || files::exists(folder / files::fromUtf8(name + ".part")) || metadata.contains(name);
     };
-    const auto metadata = readMetadata(request.category);
-    if (!metadata) return fail(tr("Could not read model metadata"));
-    auto job = std::make_unique<InstallJob>();
-    job->request = request;
-    if (!request.existingModelId.isEmpty()) {
-        if (categoryFromName(request.existingModelId.section(':', 0, 0)) != request.category)
-            return fail(tr("Attach companions using the model's original category"));
-        const auto existing = model(request.category, request.existingModelId);
-        if (!existing) return fail(tr("The requested model is not installed"));
-        job->fileName = existing->fileName;
-        job->finalPath = existing->filePath;
-        job->companionFiles = existing->companionFiles;
-        job->legacyCompanion = existing->companionFileName;
-        if (request.modelType.isEmpty()) job->request.modelType = existing->modelType;
-    } else {
-        const auto url = normalizedModelUrl(request.url);
-        if (!acceptsSource(url)) return fail(tr("Choose a readable local model file or an HTTPS model URL"));
-        job->fileName = fileNameForUrl(url);
-        const auto subtype = request.recommendedOptions.value_or(Nukleus::Protocol::defaultModelOptions("companion")).value("subtype");
-        if (request.category == ModelCategory::Companion && subtype == "mmproj"
-            && QFileInfo(job->fileName).suffix().toLower() != "gguf") return fail(tr("MMPROJ companions require GGUF files"));
-        if (request.category == ModelCategory::Companion && subtype == "t5xxl" && !isAnimationSourceFile(job->fileName))
-            return fail(tr("T5-XXL companions require GGUF or safetensors files"));
-        if (request.category == ModelCategory::Companion && subtype == "controlnet" && !isAnimationSourceFile(job->fileName))
-            return fail(tr("ControlNet companions require GGUF or safetensors files"));
-        if (request.category == ModelCategory::Companion && subtype == "lora" && !isAnimationSourceFile(job->fileName))
-            return fail(tr("LoRA companions require GGUF or safetensors files"));
-        if (!acceptsFileName(request.category, job->fileName)) return fail(tr("The URL filename is not supported for this model category"));
-        job->finalPath = QDir(directoryPath(request.category)).filePath(job->fileName);
-        const QFileInfo original(job->fileName);
-        for (int suffix = 2; QFileInfo::exists(job->finalPath) || QFileInfo::exists(job->finalPath + ".part") || metadata->contains(job->fileName); ++suffix) {
-            job->fileName = QStringLiteral("%1-%2.%3").arg(original.completeBaseName()).arg(suffix).arg(original.suffix());
-            job->finalPath = QDir(directoryPath(request.category)).filePath(job->fileName);
-        }
-        // Checked on the name the file is installed under, after any numeric suffix.
-        if (request.category == ModelCategory::Companion) {
-            const auto nameError = loraNameError(job->fileName, subtype.toString(), models(ModelCategory::Companion), {});
-            if (!nameError.isEmpty()) return fail(nameError);
-        }
-        job->files.append({"primary", url, job->fileName, job->finalPath, job->finalPath + ".part"});
-    }
-    QJsonObject urls = request.companionUrls;
-    const auto legacyRole = companionRole(request.category);
+    for (int number = 2; taken(install.fileName); ++number)
+        install.fileName = files::baseName(original) + "-" + std::to_string(number) + original.substr(original.rfind('.'));
+    // Checked on the name the file is installed under, after any numeric suffix.
+    if (category == ModelCategory::Companion)
+        if (auto reason = loraNameError(install.fileName, subtype, models(ModelCategory::Companion), {}); !reason.empty())
+            return fail(error, std::move(reason));
+    install.path = folder / files::fromUtf8(install.fileName);
+    install.files.push_back({"primary", url, install.fileName, install.path});
+    return true;
+}
+
+bool ModelCatalog::addAttachedFiles(Install &install, std::string *error) const
+{
+    const auto &request = install.request;
+    const auto category = request.category;
+    const bool animation = category == ModelCategory::Animation;
+    static const StringList animationExtensions{"safetensors", "gguf"};
+    static const StringList imageExtensions{"safetensors", "ckpt", "gguf"};
+    static const StringList projectorExtensions{"gguf"};
+    const auto legacyRole = legacyCompanionRole(category);
+    Json urls = request.companionUrls;
     if (request.companionUrl) {
-        if (legacyRole.isEmpty() || urls.contains(legacyRole)) return fail(tr("Invalid or duplicate companion role"));
-        urls.insert(legacyRole, request.companionUrl->toString());
+        if (legacyRole.empty() || json::has(urls, legacyRole)) return fail(error, "Invalid or duplicate companion role");
+        urls[legacyRole] = *request.companionUrl;
     }
-    for (auto it = urls.begin(); it != urls.end(); ++it) {
-        const auto role = it.key();
-        if ((!image && !animation && role != legacyRole) || ((image || animation) && !attachmentRoles(request.category).contains(role))
-            || !it.value().isString())
-            return fail(tr("Invalid companion role or URL"));
-        if (job->companionFiles.contains(role)) {
+    for (const auto &[role, source] : urls.items()) {
+        if (!contains(attachmentRoles(category), role) || !source.is_string()) return fail(error, "Invalid companion role or URL");
+        if (json::has(install.companionFiles, role)) {
             // An animation model may receive again a file reported missing; installed files are never replaced.
-            const auto current = companionPath(request.category, job->fileName, job->companionFiles.value(role).toString());
-            if (!animation || current.isEmpty() || QFileInfo::exists(current))
-                return fail(tr("A file for this companion role is already installed"));
+            const auto current = companionPath(category, install.fileName, json::toString(install.companionFiles[role]));
+            if (!animation || current.empty() || files::exists(current))
+                return fail(error, "A file for this companion role is already installed");
         }
-        const auto url = normalizedModelUrl(QUrl(it.value().toString()));
-        if (!acceptsSource(url)) return fail(tr("Choose a readable local companion file or an HTTPS URL"));
-        const auto name = fileNameForUrl(url);
-        const auto extensions = animation ? QStringList{"safetensors", "gguf"}
-            : (request.category == ModelCategory::LlmChat || role == "mmproj") ? QStringList{"gguf"} : QStringList{"safetensors", "ckpt", "gguf"};
-        if (!isSafeFileName(name) || !extensions.contains(QFileInfo(name).suffix(), Qt::CaseInsensitive)) return fail(tr("The companion filename is not supported"));
+        const auto parsed = Url::parse(json::toString(source));
+        const auto url = parsed ? normalizedModelUrl(*parsed) : Url();
+        if (!parsed || !acceptsSource(url, request.allowLocalFiles))
+            return fail(error, "Choose a readable local companion file or an HTTPS URL");
+        const auto name = url.fileName();
+        const auto &extensions = animation ? animationExtensions : role == "mmproj" ? projectorExtensions : imageExtensions;
+        if (!isSafeFileName(name) || !contains(extensions, files::suffix(name)))
+            return fail(error, "The companion filename is not supported");
         const bool legacy = request.companionUrl && role == legacyRole;
-        const auto relative = legacy ? QString("companions/%1/%2").arg(job->fileName, name)
-                                    : QString("companions/%1/%2/%3").arg(job->fileName, attachmentDirectory(role), name);
-        const auto finalPath = companionPath(request.category, job->fileName, relative);
-        const bool staged = std::any_of(job->files.cbegin(), job->files.cend(), [&finalPath](const auto &file) { return file.finalPath == finalPath; });
-        if (finalPath.isEmpty() || QFileInfo::exists(finalPath) || staged) return fail(tr("The companion file is already installed for this model"));
-        job->companionFiles.insert(role, relative);
-        if (legacy) job->legacyCompanion = relative;
-        job->files.append({legacy ? QString("companion") : role, url, relative, finalPath, finalPath + ".part"});
+        const auto relative = "companions/" + install.fileName + "/" + (legacy ? "" : attachmentDirectory(role) + "/") + name;
+        const auto path = companionPath(category, install.fileName, relative);
+        const bool staged = std::ranges::any_of(install.files, [&path](const auto &file) { return file.path == path; });
+        if (path.empty() || files::exists(path) || staged)
+            return fail(error, "The companion file is already installed for this model");
+        install.companionFiles[role] = relative;
+        if (legacy) install.legacyCompanion = relative;
+        install.files.push_back({legacy ? "companion" : role, url, relative, path});
     }
-    if (job->files.isEmpty() && request.existingModelId.isEmpty()) return fail(tr("No model files were provided"));
-    m_activeInstall = std::move(job);
-    QTimer::singleShot(0, this, [this, id = request.installId] {
-        if (m_activeInstall && m_activeInstall->request.installId == id) startInstall();
-    });
     return true;
 }
 
-bool ModelCatalog::isInstalling() const { return bool(m_activeInstall); }
-
-namespace
+void ModelCatalog::startNextFile()
 {
-constexpr auto TrainedLoraStagingSuffix = ".training.part";
-}
-
-bool ModelCatalog::prepareTrainedLoraStaging(const QString &outputName, QString *stagingPath, QString *errorMessage) const
-{
-    const QString fileName = outputName + QStringLiteral(".safetensors");
-    if (!isSafeFileName(fileName)) {
-        if (errorMessage) *errorMessage = tr("The LoRA name is not a file name");
-        return false;
+    std::string error;
+    if (!ensureDirectory(m_install->request.category, &error)) { failInstall(error); return; }
+    if (m_install->index >= m_install->files.size()) { completeInstall(); return; }
+    const auto &file = m_install->files[m_install->index];
+    if (!files::makeDirectories(file.path.parent_path()) || files::exists(file.path)) {
+        failInstall("Could not prepare storage without overwriting an installed file");
+        return;
     }
-    if (!ensureDirectory(ModelCategory::Companion, errorMessage)) return false;
-    if (stagingPath) *stagingPath = QDir(directoryPath(ModelCategory::Companion)).filePath(fileName + QLatin1String(TrainedLoraStagingSuffix));
-    return true;
+    m_install->redirects = 0;
+    startDownload(file.url);
 }
 
-std::optional<ModelInfo> ModelCatalog::registerTrainedLora(const QString &stagedPath, const QString &outputName, QString *errorMessage)
+void ModelCatalog::startDownload(const Url &url)
 {
-    const auto fail = [&](const QString &message) -> std::optional<ModelInfo> {
-        if (errorMessage) *errorMessage = message;
+    const auto part = m_install->files[m_install->index].part();
+    const auto progress = [this](std::int64_t received, std::optional<std::int64_t> total) { reportProgress(received, total); };
+    const auto finished = [this](const DownloadResult &result) { finishDownload(result); };
+    m_install->download.reset();
+    m_install->download = url.isLocalFile()
+        ? std::make_unique<Download>(m_context, url.localPath(), part, progress, finished)
+        : std::make_unique<Download>(m_context, url.encoded(), part, progress, finished);
+    reportProgress(0, std::nullopt);
+}
+
+void ModelCatalog::finishDownload(const DownloadResult &result)
+{
+    m_install->download.reset();
+    if (!result.redirectUrl.empty()) {
+        const auto target = Url::parse(result.redirectUrl);
+        if (++m_install->redirects > MaximumRedirects || !target || !acceptsRedirect(*target)) {
+            failInstall("Model download redirected to an untrusted host");
+            return;
+        }
+        startDownload(*target);
+        return;
+    }
+    if (result.storageFailed) { failInstall("Could not save the model download"); return; }
+    if (!result.succeeded) {
+        const auto &file = m_install->files[m_install->index];
+        const auto role = file.role == "primary" ? "model"
+            : file.role == "companion" ? legacyCompanionRole(m_install->request.category) : file.role;
+        const auto reason = result.httpStatus > 0 ? "HTTP " + std::to_string(result.httpStatus) + ": " + result.error : result.error;
+        const auto error = "Could not download " + role + " " + files::toUtf8(file.path.filename()) + ": " + reason;
+        logWarning("[Nukleus] " + error);
+        failInstall(error);
+        return;
+    }
+    ++m_install->index;
+    startNextFile();
+}
+
+void ModelCatalog::completeInstall()
+{
+    const auto &request = m_install->request;
+    const auto category = request.category;
+    std::string error;
+    // What the installation refers to may have changed while it ran.
+    if (!validateMmproj(category, request.mmprojModelId, &error)
+        || (request.recommendedOptions && !validateSharedReferences(category, *request.recommendedOptions, &error))
+        || (!request.existingModelId.empty() && request.recommendedOptions
+            && !protectRouting(request.existingModelId, &*request.recommendedOptions, &error))) {
+        failInstall(error);
+        return;
+    }
+    auto metadata = readMetadata(category);
+    if (!metadata) { failInstall("Could not read model metadata"); return; }
+    if (!request.existingModelId.empty() && !files::isFile(m_install->path)) {
+        failInstall("The requested model is no longer installed");
+        return;
+    }
+    for (auto &file : m_install->files) {
+        bool alreadyExists = false;
+        if (!files::hardLinkNoReplace(file.part(), file.path, &alreadyExists)) {
+            failInstall(alreadyExists ? "A model file is already installed" : "Could not install a model file");
+            return;
+        }
+        file.published = true;
+    }
+    Json entry = json::object(json::member(*metadata, m_install->fileName));
+    if (!m_install->legacyCompanion.empty()) entry["companionFileName"] = m_install->legacyCompanion;
+    entry["companionFiles"] = m_install->companionFiles;
+    entry["modelType"] = request.modelType;
+    if (request.recommendedOptions) entry["recommendedOptions"] = *request.recommendedOptions;
+    else if (category == ModelCategory::Companion) entry["recommendedOptions"] = defaultModelOptions("companion");
+    if (request.explicitContent && !hasNoClassification(category)) entry["explicitContent"] = *request.explicitContent;
+    if (request.displayName) entry["displayName"] = text::trimmed(*request.displayName);
+    if (request.mmprojModelId) entry["mmprojModelId"] = *request.mmprojModelId;
+    (*metadata)[m_install->fileName] = std::move(entry);
+    if (category == ModelCategory::LlmChat && request.recommendedOptions)
+        releaseExclusiveLlmRoles(*metadata, m_install->fileName, *request.recommendedOptions);
+    if (!writeMetadata(category, *metadata)) { failInstall("Could not save model metadata"); return; }
+    const auto finished = std::move(m_install);
+    for (const auto &file : finished->files) files::remove(file.part());
+    const auto installed = model(category, std::string(categoryName(category)) + ":" + finished->fileName);
+    if (installed) m_events.finished(finished->request.installId, *installed);
+    else m_events.failed(finished->request.installId, "Could not read the installed model");
+}
+
+void ModelCatalog::abandonInstall()
+{
+    m_installStart.stop();
+    const auto abandoned = std::move(m_install);
+    abandoned->download.reset(); // Closes the partial file, which some systems cannot remove while it is open.
+    for (const auto &file : abandoned->files) {
+        files::remove(file.part());
+        if (file.published) files::remove(file.path);
+        if (file.role == "primary") continue;
+        // The directories made for the file, as long as nothing else uses them.
+        for (auto parent = file.path.parent_path(); parent != directory(abandoned->request.category); parent = parent.parent_path())
+            if (std::error_code error; !fs::is_empty(parent, error) || error || !files::remove(parent)) break;
+    }
+}
+
+void ModelCatalog::failInstall(const std::string &error)
+{
+    const auto installId = m_install->request.installId;
+    abandonInstall();
+    m_events.failed(installId, error);
+}
+
+void ModelCatalog::cancel(const std::string &installId)
+{
+    if (!m_install || m_install->request.installId != installId) return;
+    const auto canceled = installId;
+    abandonInstall();
+    m_events.canceled(canceled);
+}
+
+void ModelCatalog::reportProgress(std::int64_t received, std::optional<std::int64_t> total) const
+{
+    if (m_install && m_install->index < m_install->files.size())
+        m_events.progress({m_install->request.installId, received, total, m_install->files[m_install->index].role});
+}
+
+std::optional<files::Path> ModelCatalog::prepareTrainedLoraStaging(const std::string &outputName, std::string *error) const
+{
+    const auto fileName = outputName + ".safetensors";
+    if (!isSafeFileName(fileName)) { fail(error, "The LoRA name is not a file name"); return std::nullopt; }
+    if (!ensureDirectory(ModelCategory::Companion, error)) return std::nullopt;
+    return directory(ModelCategory::Companion) / files::fromUtf8(fileName + std::string(TrainedLoraStagingSuffix));
+}
+
+std::optional<ModelInfo> ModelCatalog::registerTrainedLora(const files::Path &staged, const std::string &outputName, std::string *error)
+{
+    const auto refuse = [error](std::string message) -> std::optional<ModelInfo> {
+        fail(error, std::move(message));
         return std::nullopt;
     };
-    const QString fileName = outputName + QStringLiteral(".safetensors");
-    if (!isSafeFileName(fileName)) return fail(tr("The LoRA name is not a file name"));
-    if (!QFileInfo(stagedPath).isFile()) return fail(tr("The trained file is not staged"));
-    const QString directory = directoryPath(ModelCategory::Companion);
-    const QString finalPath = QDir(directory).filePath(fileName);
+    const auto fileName = outputName + ".safetensors";
+    if (!isSafeFileName(fileName)) return refuse("The LoRA name is not a file name");
+    if (!files::isFile(staged)) return refuse("The trained file is not staged");
+    const auto folder = directory(ModelCategory::Companion);
+    const auto path = folder / files::fromUtf8(fileName);
     const auto metadata = readMetadata(ModelCategory::Companion);
-    if (!metadata) return fail(tr("Could not read model metadata"));
+    if (!metadata) return refuse("Could not read model metadata");
     // An installed companion holds the name, whatever its extension.
-    const QString held = tr("The name %1 is now held by an installed companion").arg(outputName);
-    if (!loraNameError(fileName, QStringLiteral("lora"), models(ModelCategory::Companion), {}).isEmpty()) return fail(held);
-    if (QFileInfo::exists(finalPath) || metadata->contains(fileName)) return fail(held);
+    const auto held = "The name " + outputName + " is now held by an installed companion";
+    if (!loraNameError(fileName, "lora", models(ModelCategory::Companion), {}).empty() || files::exists(path)
+        || metadata->contains(fileName)) return refuse(held);
     // A file being downloaded holds its name too: the installation will publish it under that name.
-    const QString downloading = tr("The name %1 is now held by a file being downloaded").arg(outputName);
-    const auto sameBaseName = [&outputName](const QString &name) {
-        return QFileInfo(name).completeBaseName().compare(outputName, Qt::CaseInsensitive) == 0;
+    const auto downloading = "The name " + outputName + " is now held by a file being downloaded";
+    const auto sameName = [&outputName](std::string_view name) {
+        return text::equalsIgnoringCase(files::baseName(name), outputName);
     };
-    const QDir companions(directory);
-    for (const QFileInfo &part : companions.entryInfoList({QStringLiteral("*.part")}, QDir::Files | QDir::Hidden)) {
-        if (part.fileName().endsWith(QLatin1String(TrainedLoraStagingSuffix))) continue;
-        if (sameBaseName(part.completeBaseName())) return fail(downloading);
-    }
-    if (m_activeInstall) {
-        for (const auto &file : m_activeInstall->files)
-            if (QFileInfo(file.finalPath).absolutePath() == companions.absolutePath() && sameBaseName(QFileInfo(file.finalPath).fileName()))
-                return fail(downloading);
-    }
+    for (const auto &name : entryNames(folder))
+        if (name.ends_with(".part") && !name.ends_with(TrainedLoraStagingSuffix) && sameName(files::baseName(name)))
+            return refuse(downloading);
+    if (m_install)
+        for (const auto &file : m_install->files)
+            if (file.path.parent_path() == folder && sameName(files::toUtf8(file.path.filename()))) return refuse(downloading);
     bool alreadyExists = false;
-    if (!createHardLinkNoReplace(stagedPath, finalPath, &alreadyExists))
-        return fail(alreadyExists ? held : tr("Could not install the trained file"));
-    auto updated = *metadata;
-    updated.insert(fileName, QJsonObject{{QStringLiteral("companionFiles"), QJsonObject{}},
-                                         {QStringLiteral("modelType"), QStringLiteral("checkpoint")},
-                                         {QStringLiteral("recommendedOptions"), QJsonObject{{QStringLiteral("subtype"), QStringLiteral("lora")}}},
-                                         {QStringLiteral("displayName"), outputName}});
+    if (!files::hardLinkNoReplace(staged, path, &alreadyExists))
+        return refuse(alreadyExists ? held : "Could not install the trained file");
+    Json updated = *metadata;
+    updated[fileName] = {{"companionFiles", Json::object()}, {"modelType", "checkpoint"},
+                         {"recommendedOptions", {{"subtype", "lora"}}}, {"displayName", outputName}};
     if (!writeMetadata(ModelCategory::Companion, updated)) {
-        QFile::remove(finalPath);
-        return fail(tr("Could not save model metadata"));
+        files::remove(path);
+        return refuse("Could not save model metadata");
     }
-    QFile::remove(stagedPath);
-    const auto installed = model(ModelCategory::Companion, QStringLiteral("companion:") + fileName);
+    files::remove(staged);
+    auto installed = model(ModelCategory::Companion, "companion:" + fileName);
     if (!installed) {
-        QFile::remove(finalPath);
+        files::remove(path);
         writeMetadata(ModelCategory::Companion, *metadata);
-        return fail(tr("Could not read the installed model"));
+        return refuse("Could not read the installed model");
     }
     return installed;
 }
 
 void ModelCatalog::removeTrainedLoraLeftovers() const
 {
-    if (directoryPath(ModelCategory::Companion).isEmpty()) return;
-    const QDir companions(directoryPath(ModelCategory::Companion));
-    for (const QFileInfo &leftover : companions.entryInfoList({QStringLiteral("*") + QLatin1String(TrainedLoraStagingSuffix)}, QDir::Files | QDir::Hidden))
-        if (!QFile::remove(leftover.absoluteFilePath()))
-            qWarning().noquote() << QStringLiteral("[Nukleus] Could not remove the half-copied trained file %1; a training of the same name will fail to install.").arg(leftover.absoluteFilePath());
+    const auto folder = directory(ModelCategory::Companion);
+    for (const auto &name : entryNames(folder))
+        if (name.ends_with(TrainedLoraStagingSuffix) && !files::remove(folder / files::fromUtf8(name)))
+            logWarning("[Nukleus] Could not remove the half-copied trained file " + name
+                       + "; a training of the same name will fail to install.");
 }
 
-void ModelCatalog::cancel(const QString &installId)
-{
-    if (!m_activeInstall || m_activeInstall->request.installId != installId) return;
-    // Reuse cleanup without emitting a failure for an intentional cancellation.
-    QSignalBlocker blocker(this);
-    failActiveInstall(tr("Model installation canceled"));
-    blocker.unblock();
-    emit installCanceled(installId);
-}
-
-bool ModelCatalog::configure(const QString &id, const QJsonObject &options, QString *error, std::optional<bool> explicitContent, std::optional<QString> displayName, std::optional<QString> mmprojModelId)
+bool ModelCatalog::configure(const std::string &id, const Json &options, std::string *error, std::optional<bool> explicitContent,
+                             const std::optional<std::string> &displayName, const std::optional<std::string> &mmprojModelId)
 {
     if (!protectRouting(id, &options, error)) return false;
     const auto info = modelById(id);
-    if (!info) { if (error) *error = tr("The requested model is not installed"); return false; }
-    const auto category = *categoryFromName(id.section(':', 0, 0));
-    if (!Nukleus::Protocol::validateModelOptions(categoryName(category), options, error)) return false;
-    if (!validateImageReferences(category, options, error)) return false;
+    if (!info) return fail(error, "The requested model is not installed");
+    const auto category = *categoryOf(id);
+    if (!validateModelOptions(categoryName(category), options, error)) return false;
+    if (!validateSharedReferences(category, options, error)) return false;
     const auto uses = sharedUses(id);
-    const bool unknownUses = uses.contains(QStringLiteral("unknown"));
-    const bool keepsSubtype = category != ModelCategory::Companion
-        || ((!uses.contains("vae") || options.value("subtype") == "vae") && (!uses.contains("t5xxl") || options.value("subtype") == "t5xxl")
-            && (!unknownUses || options.value("subtype") == info->recommendedOptions.value("subtype")));
-    const bool keepsEncoder = category != ModelCategory::LlmChat
-        || ((!uses.contains("llm") && !unknownUses) || options.value("canBeTextEncoder").toBool());
-    if (!keepsSubtype || !keepsEncoder) {
-        if (error) *error = tr("This model is assigned to an image-generation or animation model");
-        return false;
+    const bool unknownUses = contains(uses, "unknown");
+    const auto subtype = json::toString(json::member(options, "subtype"));
+    const bool companion = category == ModelCategory::Companion;
+    const bool keepsSubtype = !companion
+        || ((!contains(uses, "vae") || subtype == "vae") && (!contains(uses, "t5xxl") || subtype == "t5xxl")
+            && (!unknownUses || subtype == info->option("subtype")));
+    const bool keepsEncoder = category != ModelCategory::LlmChat || (!contains(uses, "llm") && !unknownUses)
+        || json::toBool(json::member(options, "canBeTextEncoder"));
+    if (!keepsSubtype || !keepsEncoder)
+        return fail(error, "This model is assigned to an image-generation or animation model");
+    if (companion) {
+        if (auto reason = subtypeFormatError(info->fileName, subtype); !reason.empty()) return fail(error, std::move(reason));
+        if (auto reason = loraNameError(info->fileName, subtype, models(category), info->fileName); !reason.empty())
+            return fail(error, std::move(reason));
     }
-    if (category == ModelCategory::Companion && options.value("subtype") == "t5xxl" && !isAnimationSourceFile(info->fileName)) {
-        if (error) *error = tr("T5-XXL companions require GGUF or safetensors files");
-        return false;
-    }
-    if (category == ModelCategory::Companion && options.value("subtype") == "controlnet" && !isAnimationSourceFile(info->fileName)) {
-        if (error) *error = tr("ControlNet companions require GGUF or safetensors files");
-        return false;
-    }
-    if (category == ModelCategory::Companion && options.value("subtype") == "lora" && !isAnimationSourceFile(info->fileName)) {
-        if (error) *error = tr("LoRA companions require GGUF or safetensors files");
-        return false;
-    }
-    if (category == ModelCategory::Companion) {
-        const auto nameError = loraNameError(info->fileName, options.value("subtype").toString(), models(ModelCategory::Companion), info->fileName);
-        if (!nameError.isEmpty()) {
-            if (error) *error = nameError;
-            return false;
-        }
-    }
-    const auto name = displayName.value_or(info->displayName).trimmed();
-    if (name.isEmpty() || name.size() > 256) { if (error) *error = tr("A display name of 1–256 characters is required"); return false; }
+    const auto name = text::trimmed(displayName.value_or(info->displayName));
+    if (name.empty() || text::length(name) > 256) return fail(error, "A display name of 1–256 characters is required");
     if (!validateMmproj(category, mmprojModelId, error)) return false;
-    if ((category == ModelCategory::Upscaler || category == ModelCategory::Companion) && explicitContent.value_or(false)) {
-        if (error) *error = tr("This category has no explicit-content setting");
-        return false;
-    }
-    if (category == ModelCategory::Companion) {
-        if (options.value("subtype") != "mmproj"
-            && (!readMetadata(ModelCategory::LlmChat)
-                || (m_activeInstall && m_activeInstall->request.mmprojModelId == id))) {
-            if (error) *error = tr("Could not safely change an assigned MMPROJ companion");
-            return false;
-        }
-        if (options.value("subtype") == "mmproj" && QFileInfo(info->filePath).suffix().toLower() != "gguf") {
-            if (error) *error = tr("MMPROJ companions require GGUF files");
-            return false;
-        }
-        for (const auto& model : models(ModelCategory::LlmChat))
-            if (model.mmprojModelId == id && options.value("subtype") != "mmproj") {
-                if (error) *error = tr("This companion is assigned to an LLM model");
-                return false;
-            }
+    if (hasNoClassification(category) && explicitContent.value_or(false))
+        return fail(error, "This category has no explicit-content setting");
+    if (companion && subtype != "mmproj") {
+        if (!readMetadata(ModelCategory::LlmChat) || (m_install && m_install->request.mmprojModelId == id))
+            return fail(error, "Could not safely change an assigned MMPROJ companion");
+        if (isLlmProjector(id)) return fail(error, "This companion is assigned to an LLM model");
     }
     auto metadata = readMetadata(category);
-    if (!metadata) { if (error) *error = tr("Could not read model metadata"); return false; }
-    QJsonObject entry = metadata->value(info->fileName).toObject();
-    if (!info->companionFileName.isEmpty()) entry.insert("companionFileName", info->companionFileName);
-    entry.insert("recommendedOptions", options);
-    if (explicitContent && category != ModelCategory::Upscaler && category != ModelCategory::Companion) entry.insert("explicitContent", *explicitContent);
-    entry.insert("displayName", name);
-    if (mmprojModelId) entry.insert("mmprojModelId", *mmprojModelId);
-    metadata->insert(info->fileName, entry);
+    if (!metadata) return fail(error, "Could not read model metadata");
+    Json entry = json::object(json::member(*metadata, info->fileName));
+    if (!info->companionFileName.empty()) entry["companionFileName"] = info->companionFileName;
+    entry["recommendedOptions"] = options;
+    if (explicitContent && !hasNoClassification(category)) entry["explicitContent"] = *explicitContent;
+    entry["displayName"] = name;
+    if (mmprojModelId) entry["mmprojModelId"] = *mmprojModelId;
+    (*metadata)[info->fileName] = std::move(entry);
     if (category == ModelCategory::LlmChat) releaseExclusiveLlmRoles(*metadata, info->fileName, options);
-    if (!writeMetadata(category, *metadata)) { if (error) *error = tr("Could not save model metadata"); return false; }
-    return true;
+    return writeMetadata(category, *metadata) || fail(error, "Could not save model metadata");
 }
 
-bool ModelCatalog::validateImageReferences(ModelCategory category, const QJsonObject& options, QString* error) const
+bool ModelCatalog::configureStyles(const std::string &id, const std::vector<PromptStyle> &styles, std::string *error)
 {
-    const bool animation = category == ModelCategory::Animation;
-    if (category != ModelCategory::ImageGeneration && !animation) return true;
-    for (const auto& key : {QString("vaeModelId"), QString("textEncoderModelId")}) {
-        const auto id = options.value(key).toString();
-        if (id.isEmpty() && !animation) continue;
-        const auto target = id.isEmpty() ? std::optional<ModelInfo>() : modelById(id);
-        const bool valid = target && (key == "vaeModelId"
-            ? id.startsWith("companion:") && target->recommendedOptions.value("subtype") == "vae"
-            : animation ? id.startsWith("companion:") && target->recommendedOptions.value("subtype") == "t5xxl"
-                        : id.startsWith("llm-chat:") && target->recommendedOptions.value("canBeTextEncoder").toBool());
-        if (!valid) {
-            if (error) *error = animation ? tr("Select an installed VAE companion and an installed T5-XXL text encoder companion")
-                                          : tr("Select an installed VAE or an eligible LLM text encoder");
-            return false;
-        }
-    }
-    return true;
+    const auto info = model(ModelCategory::ImageGeneration, id);
+    if (!info) return fail(error, "Styles require an installed image-generation model");
+    if (!validatePromptStyles(styles, error)) return false;
+    auto metadata = readMetadata(ModelCategory::ImageGeneration);
+    if (!metadata) return fail(error, "Could not read model metadata");
+    Json entry = json::object(json::member(*metadata, info->fileName));
+    if (!info->companionFileName.empty()) entry["companionFileName"] = info->companionFileName;
+    entry["styles"] = promptStylesToJson(styles);
+    (*metadata)[info->fileName] = std::move(entry);
+    return writeMetadata(ModelCategory::ImageGeneration, *metadata) || fail(error, "Could not save model metadata");
 }
 
-QStringList ModelCatalog::sharedUses(const QString& id) const
+bool ModelCatalog::validateMmproj(ModelCategory category, const std::optional<std::string> &id, std::string *error) const
 {
-    // How image-generation and animation models, installed or being installed, use a shared model:
-    // "vae", "llm" (image text encoder) or "t5xxl" (animation text encoder); "unknown" when a catalogue cannot be read.
-    QStringList uses;
-    if (!id.startsWith("companion:") && !id.startsWith("llm-chat:")) return uses;
-    const auto add = [&uses, &id](ModelCategory category, const QJsonObject& options) {
-        if (options.value("vaeModelId").toString() == id && !uses.contains("vae")) uses.append("vae");
-        const auto encoder = category == ModelCategory::Animation ? QStringLiteral("t5xxl") : QStringLiteral("llm");
-        if (options.value("textEncoderModelId").toString() == id && !uses.contains(encoder)) uses.append(encoder);
+    if (!id) return true;
+    if (category != ModelCategory::LlmChat) return fail(error, "Only LLM models may select an MMPROJ companion");
+    return id->empty() || companion(*id, "mmproj") || fail(error, "Select an installed MMPROJ companion");
+}
+
+bool ModelCatalog::validateSharedReferences(ModelCategory category, const Json &options, std::string *error) const
+{
+    const auto vae = json::toString(json::member(options, "vaeModelId"));
+    const auto encoder = json::toString(json::member(options, "textEncoderModelId"));
+    if (category == ModelCategory::Animation)
+        return (companion(vae, "vae") && companion(encoder, "t5xxl"))
+            || fail(error, "Select an installed VAE companion and an installed T5-XXL text encoder companion");
+    if (category != ModelCategory::ImageGeneration) return true;
+    const auto isEncoder = [this](const std::string &id) {
+        const auto llm = model(ModelCategory::LlmChat, id);
+        return llm && json::toBool(json::member(llm->recommendedOptions, "canBeTextEncoder"));
+    };
+    return ((vae.empty() || companion(vae, "vae")) && (encoder.empty() || isEncoder(encoder)))
+        || fail(error, "Select an installed VAE or an eligible LLM text encoder");
+}
+
+// How image-generation and animation models, installed or being installed, use a shared model: "vae", "llm" (image
+// text encoder) or "t5xxl" (animation text encoder); "unknown" when a catalogue cannot be read.
+StringList ModelCatalog::sharedUses(std::string_view id) const
+{
+    StringList uses;
+    if (!id.starts_with("companion:") && !id.starts_with("llm-chat:")) return uses;
+    const auto add = [&uses, id](ModelCategory category, const Json &options) {
+        if (json::toString(json::member(options, "vaeModelId")) == id) uses.emplace_back("vae");
+        if (json::toString(json::member(options, "textEncoderModelId")) == id)
+            uses.emplace_back(category == ModelCategory::Animation ? "t5xxl" : "llm");
     };
     for (const auto category : {ModelCategory::ImageGeneration, ModelCategory::Animation}) {
-        if (!readMetadata(category)) { uses.append("unknown"); continue; }
-        if (m_activeInstall && m_activeInstall->request.category == category && m_activeInstall->request.recommendedOptions)
-            add(category, *m_activeInstall->request.recommendedOptions);
-        for (const auto& model : models(category)) add(category, model.recommendedOptions);
+        if (!readMetadata(category)) { uses.emplace_back("unknown"); continue; }
+        if (m_install && m_install->request.category == category && m_install->request.recommendedOptions)
+            add(category, *m_install->request.recommendedOptions);
+        for (const auto &model : models(category)) add(category, model.recommendedOptions);
     }
     return uses;
 }
 
-bool ModelCatalog::configureStyles(const QString &id, const QList<Nukleus::PromptStyle> &styles, QString *error)
+std::optional<ModelRouting> ModelCatalog::routing(std::string *error) const
 {
-    const auto fail = [error](const QString &message) { if (error) *error = message; return false; };
-    const auto info = model(ModelCategory::ImageGeneration, id);
-    if (!info) return fail(tr("Styles require an installed image-generation model"));
-    if (!Nukleus::Protocol::validatePromptStyles(styles, error)) return false;
-    auto metadata = readMetadata(ModelCategory::ImageGeneration);
-    if (!metadata) return fail(tr("Could not read model metadata"));
-    auto entry = metadata->value(info->fileName).toObject();
-    if (!info->companionFileName.isEmpty()) entry.insert("companionFileName", info->companionFileName);
-    entry.insert("styles", Nukleus::Protocol::promptStylesToJson(styles));
-    metadata->insert(info->fileName, entry);
-    if (!writeMetadata(ModelCategory::ImageGeneration, *metadata)) return fail(tr("Could not save model metadata"));
-    return true;
-}
-
-std::optional<Nukleus::ModelRouting> ModelCatalog::routing(QString *error) const
-{
-    const QString path = QDir(configurationPath()).filePath("model-routing.json");
-    if (!QFileInfo::exists(path)) return Nukleus::Protocol::starterModelRouting();
-    QFile file(path);
-    if (!file.open(QIODevice::ReadOnly)) {
-        if (error) *error = tr("Could not read model routing configuration");
-        return std::nullopt;
-    }
-    QJsonParseError parseError;
-    const auto document = QJsonDocument::fromJson(file.readAll(), &parseError);
-    if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
-        if (error) *error = tr("Malformed model routing configuration");
-        return std::nullopt;
-    }
-    auto value = Nukleus::Protocol::modelRoutingFromJson(document.object(), error);
+    if (!files::exists(routingPath())) return starterModelRouting();
+    const auto bytes = files::read(routingPath());
+    if (!bytes) { fail(error, "Could not read model routing configuration"); return std::nullopt; }
+    const auto document = json::parse(*bytes);
+    if (!document || !document->is_object()) { fail(error, "Malformed model routing configuration"); return std::nullopt; }
+    auto value = modelRoutingFromJson(*document, error);
     if (value) initializeRoutingOptions(*value);
     return value;
 }
 
-void ModelCatalog::initializeRoutingOptions(Nukleus::ModelRouting &routing) const
+void ModelCatalog::initializeRoutingOptions(ModelRouting &routing) const
 {
-    const auto defaults = Nukleus::Protocol::defaultModelOptions("image-generation");
-    const auto initialize = [&](Nukleus::ModelAssignment &a) {
-        if (a.modelId.isEmpty()) return;
-        const auto info = model(ModelCategory::ImageGeneration, a.modelId);
-        const auto options = info ? info->recommendedOptions : QJsonObject{};
-        if (!a.steps) a.steps = options.value("steps").toInt(defaults.value("steps").toInt());
-        if (!a.cfgScale) a.cfgScale = options.value("cfgScale").toDouble(defaults.value("cfgScale").toDouble());
+    const auto defaults = defaultModelOptions("image-generation");
+    const auto initialize = [&](ModelAssignment &assignment) {
+        if (assignment.modelId.empty() || (assignment.steps && assignment.cfgScale)) return;
+        const auto info = model(ModelCategory::ImageGeneration, assignment.modelId);
+        const Json options = info ? info->recommendedOptions : Json::object();
+        if (!assignment.steps) assignment.steps = json::toInt(json::member(options, "steps"), json::toInt(defaults["steps"]));
+        if (!assignment.cfgScale)
+            assignment.cfgScale = json::toDouble(json::member(options, "cfgScale"), json::toDouble(defaults["cfgScale"]));
     };
     for (auto &preset : routing.presets) initialize(preset.model);
     for (auto &quality : routing.editingQualities) initialize(quality.model);
 }
 
-bool ModelCatalog::validateRoutingReferences(const Nukleus::ModelRouting &routing, QString *error) const
+bool ModelCatalog::validateRoutingReferences(const ModelRouting &routing, std::string *error) const
 {
-    const auto validate = [&](const Nukleus::ModelAssignment &a, const QString &name, const QString &capability) {
-        if (a.modelId.isEmpty()) return true;
-        const auto info = model(ModelCategory::ImageGeneration, a.modelId);
-        if (!info || !info->recommendedOptions.value(capability).toBool(true)) {
-            if (error) *error = tr("%1 must select an installed model supporting %2, or Unassigned").arg(name, capability);
-            return false;
-        }
-        return true;
+    const auto validate = [&](const ModelAssignment &assignment, const std::string &name, const std::string &capability) {
+        if (assignment.modelId.empty()) return true;
+        const auto info = model(ModelCategory::ImageGeneration, assignment.modelId);
+        return (info && json::toBool(json::member(info->recommendedOptions, capability), true))
+            || fail(error, name + " must select an installed model supporting " + capability + ", or Unassigned");
     };
-    for (const auto &p : routing.presets)
-        if (!validate(p.model, p.name, "canGenerate")) return false;
-    for (const auto &q : routing.editingQualities)
-        if (!validate(q.model, tr("Editing quality %1").arg(q.name), "canEdit")) return false;
-    return true;
+    return std::ranges::all_of(routing.presets, [&](const auto &preset) { return validate(preset.model, preset.name, "canGenerate"); })
+        && std::ranges::all_of(routing.editingQualities, [&](const auto &quality) {
+               return validate(quality.model, "Editing quality " + quality.name, "canEdit");
+           });
 }
 
-bool ModelCatalog::configureRouting(const Nukleus::ModelRouting &value, QString *error)
+bool ModelCatalog::configureRouting(const ModelRouting &value, std::string *error)
 {
-    if (!routing(error) || !Nukleus::Protocol::validateModelRouting(value, error)
-        || !validateRoutingReferences(value, error)) return false;
-    if (!QDir().mkpath(configurationPath())) {
-        if (error) *error = tr("Could not create the model configuration directory");
-        return false;
-    }
-    QSaveFile file(QDir(configurationPath()).filePath("model-routing.json"));
+    // A document that cannot be read is never overwritten.
+    if (!routing(error) || !validateModelRouting(value, error) || !validateRoutingReferences(value, error)) return false;
+    if (!files::makeDirectories(routingPath().parent_path()))
+        return fail(error, "Could not create the model configuration directory");
     auto saved = value;
     initializeRoutingOptions(saved);
-    if (!Nukleus::Protocol::validateModelRouting(saved, error)) return false;
-    const auto bytes = QJsonDocument(Nukleus::Protocol::modelRoutingToJson(saved)).toJson();
-    if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit()) {
-        if (error) *error = tr("Could not save model routing configuration");
-        return false;
-    }
-    return true;
+    if (!validateModelRouting(saved, error)) return false;
+    return files::writeAtomically(routingPath(), json::dumpIndented(modelRoutingToJson(saved)))
+        || fail(error, "Could not save model routing configuration");
 }
 
-bool ModelCatalog::protectRouting(const QString &id, const QJsonObject *options, QString *error) const
+bool ModelCatalog::protectRouting(std::string_view id, const Json *options, std::string *error) const
 {
-    if (!id.startsWith("image-generation:")) return true;
+    if (!id.starts_with("image-generation:")) return true;
     const auto value = routing(error);
     if (!value) return false;
-    const auto permitted = [&](const Nukleus::ModelAssignment &a, const QString &capability) {
-        if (a.modelId == id && (!options || !options->value(capability).toBool(true))) {
-            if (error) *error = tr("This model is assigned to a preset or to an editing quality; clear its assignment first");
-            return false;
-        }
-        return true;
+    const auto permitted = [&](const ModelAssignment &assignment, std::string_view capability) {
+        return assignment.modelId != id || (options && json::toBool(json::member(*options, capability), true))
+            || fail(error, "This model is assigned to a preset or to an editing quality; clear its assignment first");
     };
-    for (const auto &p : value->presets)
-        if (!permitted(p.model, "canGenerate")) return false;
-    for (const auto &q : value->editingQualities)
-        if (!permitted(q.model, "canEdit")) return false;
-    return true;
+    return std::ranges::all_of(value->presets, [&](const auto &preset) { return permitted(preset.model, "canGenerate"); })
+        && std::ranges::all_of(value->editingQualities, [&](const auto &quality) { return permitted(quality.model, "canEdit"); });
 }
 
-QString ModelCatalog::rootPath() const
+files::Path ModelCatalog::directory(ModelCategory category) const
 {
-    return m_rootPathOverride.has_value() ? *m_rootPathOverride : ServicePaths::modelsPath();
-}
-
-QString ModelCatalog::configurationPath() const
-{
-    return m_catalogPath.value_or(rootPath());
-}
-
-QString ModelCatalog::companionMetadataPath(ModelCategory category) const
-{
-    if (!m_catalogPath) return QDir(directoryPath(category)).filePath(QStringLiteral("metadata.json"));
-    return QDir(*m_catalogPath).filePath(QFileInfo(directoryPath(category)).fileName() + QStringLiteral(".json"));
-}
-
-QString ModelCatalog::companionPath(ModelCategory category, const QString &primaryFileName, const QString &companionFileName) const
-{
-    const QString prefix = QStringLiteral("companions/%1/").arg(primaryFileName);
-    if (!isSafeFileName(primaryFileName) || !companionFileName.startsWith(prefix)) return {};
-    const auto parts = companionFileName.mid(prefix.size()).split('/');
-    if (parts.size() < 1 || parts.size() > 2) return {};
-    for (const auto &part : parts) if (!isSafeFileName(part)) return {};
-    if (parts.size() == 2 && !QStringList{"vae", "clip-l", "clip-g", "llm", "mmproj", "lora", "high-noise"}.contains(parts.first())) return {};
-    return QDir(directoryPath(category)).filePath(companionFileName);
-}
-
-std::optional<QJsonObject> ModelCatalog::readMetadata(ModelCategory category) const
-{
-    QFile file(companionMetadataPath(category));
-    if (!QFileInfo::exists(file.fileName())) return QJsonObject{};
-    if (!file.open(QIODevice::ReadOnly)) return std::nullopt;
-    const auto document = QJsonDocument::fromJson(file.readAll());
-    if (!document.isObject()) return std::nullopt;
-    return document.object();
-}
-
-bool ModelCatalog::writeMetadata(ModelCategory category, const QJsonObject &metadata) const
-{
-    if (m_catalogPath && !QDir().mkpath(*m_catalogPath)) return false;
-    QSaveFile file(companionMetadataPath(category));
-    if (!file.open(QIODevice::WriteOnly)) return false;
-    const auto bytes = QJsonDocument(metadata).toJson(QJsonDocument::Compact);
-    return file.write(bytes) == bytes.size() && file.commit();
-}
-
-QString ModelCatalog::directoryPath(ModelCategory category) const
-{
-    const QString root = rootPath();
-    if (root.isEmpty()) return {};
     switch (category) {
-    case ModelCategory::ImageGeneration: return m_catalogPath ? QDir(root).filePath(QStringLiteral("generation")) : root;
-    case ModelCategory::Upscaler: return QDir(root).filePath(QStringLiteral("upscale"));
-    case ModelCategory::LlmChat: return QDir(root).filePath(QStringLiteral("llm"));
-    case ModelCategory::Companion: return QDir(root).filePath(QStringLiteral("companion"));
-    case ModelCategory::Animation: return QDir(root).filePath(QStringLiteral("animation"));
+    case ModelCategory::ImageGeneration: return m_catalogPath.empty() ? m_modelsPath : m_modelsPath / "generation";
+    case ModelCategory::Upscaler: return m_modelsPath / "upscale";
+    case ModelCategory::LlmChat: return m_modelsPath / "llm";
+    case ModelCategory::Companion: return m_modelsPath / "companion";
+    case ModelCategory::Animation: return m_modelsPath / "animation";
     }
     return {};
 }
 
-bool ModelCatalog::ensureStorage(QString *errorMessage) const
+files::Path ModelCatalog::metadataPath(ModelCategory category) const
 {
-    for (const ModelCategory category : categories())
-        if (!ensureDirectory(category, errorMessage)) return false;
-    if (!QDir().mkpath(configurationPath())) {
-        if (errorMessage) *errorMessage = tr("Could not create the model configuration directory");
-        return false;
-    }
-    return true;
+    if (m_catalogPath.empty()) return directory(category) / "metadata.json";
+    auto name = directory(category).filename();
+    name += ".json";
+    return m_catalogPath / name;
 }
 
-bool ModelCatalog::ensureDirectory(ModelCategory category, QString *errorMessage) const
+files::Path ModelCatalog::routingPath() const { return (m_catalogPath.empty() ? m_modelsPath : m_catalogPath) / RoutingFileName; }
+
+files::Path ModelCatalog::companionPath(ModelCategory category, const std::string &primary, const std::string &relative) const
 {
-    const QString directory = directoryPath(category);
-    if (directory.isEmpty() || !QDir().mkpath(directory)) {
-        if (errorMessage) *errorMessage = tr("Could not create the model directory");
-        return false;
-    }
-    return true;
+    static const StringList directories{"vae", "clip-l", "clip-g", "llm", "mmproj", "lora", "high-noise"};
+    const auto prefix = "companions/" + primary + "/";
+    if (!isSafeFileName(primary) || !relative.starts_with(prefix)) return {};
+    const auto parts = text::split(std::string_view(relative).substr(prefix.size()), '/');
+    if (parts.size() > 2 || !std::ranges::all_of(parts, isSafeFileName)) return {};
+    if (parts.size() == 2 && !contains(directories, parts.front())) return {};
+    return directory(category) / files::fromUtf8(relative);
 }
 
-bool ModelCatalog::acceptsUrl(const QUrl &url) const
+std::optional<Json> ModelCatalog::readMetadata(ModelCategory category) const
 {
-    if (!url.isValid() || url.userInfo().size() > 0 || url.host().isEmpty() || url.hasFragment()) return false;
-    const bool allowedScheme = url.scheme() == QStringLiteral("https")
-                               || (m_allowInsecureTestUrls && url.scheme() == QStringLiteral("http"));
-    const bool allowedHost = url.scheme() == QStringLiteral("https")
-                             || (m_allowInsecureTestUrls && url.host() == QStringLiteral("127.0.0.1"));
-    const QStringList path = url.path(QUrl::FullyDecoded).split(QLatin1Char('/'), Qt::SkipEmptyParts);
-    return allowedScheme && allowedHost && !path.isEmpty() && isSafeFileName(path.constLast());
+    const auto path = metadataPath(category);
+    if (!files::exists(path)) return Json::object();
+    const auto bytes = files::read(path);
+    auto document = bytes ? json::parse(*bytes) : std::nullopt;
+    return document && document->is_object() ? std::move(document) : std::nullopt;
 }
 
-bool ModelCatalog::acceptsRedirectUrl(const QUrl &url) const
+bool ModelCatalog::writeMetadata(ModelCategory category, const Json &metadata) const
 {
-    if (!url.isValid() || !url.userInfo().isEmpty()) return false;
-    if (m_allowInsecureTestUrls && url.scheme() == QStringLiteral("http") && url.host() == QStringLiteral("127.0.0.1")) return true;
-    return url.scheme() == QStringLiteral("https") && !url.host().isEmpty() && !url.hasFragment();
+    return (m_catalogPath.empty() || files::makeDirectories(m_catalogPath))
+        && files::writeAtomically(metadataPath(category), json::dump(metadata));
 }
 
-bool ModelCatalog::acceptsFileName(ModelCategory category, const QString &fileName) const
+bool ModelCatalog::ensureStorage(std::string *error) const
 {
-    return isSafeFileName(fileName) && extensionsFor(category).contains(QFileInfo(fileName).suffix(), Qt::CaseInsensitive);
+    return std::ranges::all_of(categories(), [&](ModelCategory category) { return ensureDirectory(category, error); })
+        && (files::makeDirectories(routingPath().parent_path())
+            || fail(error, "Could not create the model configuration directory"));
 }
 
-QString ModelCatalog::fileNameForUrl(const QUrl &url) const
+bool ModelCatalog::ensureDirectory(ModelCategory category, std::string *error) const
 {
-    return url.path(QUrl::FullyDecoded).split(QLatin1Char('/'), Qt::SkipEmptyParts).constLast();
+    return files::makeDirectories(directory(category)) || fail(error, "Could not create the model directory");
 }
-
-void ModelCatalog::startInstall()
-{
-    if (!m_activeInstall) return;
-    QString error;
-    if (!ensureDirectory(m_activeInstall->request.category, &error)) { failActiveInstall(error); return; }
-    if (m_activeInstall->fileIndex >= m_activeInstall->files.size()) { completeInstall(); return; }
-    const auto &file = m_activeInstall->files.at(m_activeInstall->fileIndex);
-    if (!QDir().mkpath(QFileInfo(file.finalPath).absolutePath()) || QFileInfo::exists(file.finalPath)) {
-        failActiveInstall(tr("Could not prepare storage without overwriting an installed file")); return;
-    }
-    QFile::remove(file.partPath);
-    m_activeInstall->partFile = std::make_unique<QFile>(file.partPath);
-    if (!m_activeInstall->partFile->open(QIODevice::WriteOnly)) { failActiveInstall(tr("Could not prepare model storage")); return; }
-    m_activeInstall->redirectCount = 0;
-    m_activeInstall->bytesDownloaded = 0;
-    m_activeInstall->totalBytes.reset();
-    startRequest(file.url);
-}
-
-void ModelCatalog::startRequest(const QUrl &url)
-{
-    QNetworkRequest request(url);
-    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
-    QNetworkReply *reply = m_networkManager->get(request);
-    m_activeInstall->reply = reply;
-    connect(reply, &QNetworkReply::readyRead, this, [this, reply] {
-        if (!m_activeInstall || m_activeInstall->reply != reply) return;
-        const int statusCode = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-        if (statusCode >= 300 && statusCode < 400) {
-            reply->readAll();
-            return;
-        }
-        writeAvailableData();
-    });
-    connect(reply, &QNetworkReply::downloadProgress, this, [this, reply](qint64 received, qint64 total) {
-        if (!m_activeInstall || m_activeInstall->reply != reply) return;
-        m_activeInstall->bytesDownloaded = received;
-        m_activeInstall->totalBytes = total > 0 ? std::optional<qint64>(total) : std::nullopt;
-        emitProgress(ModelInstallState::Downloading, received, m_activeInstall->totalBytes);
-    });
-    connect(reply, &QNetworkReply::finished, this, [this, reply] {
-        if (m_activeInstall && m_activeInstall->reply == reply) finishNetworkRequest();
-    });
-    emitProgress(ModelInstallState::Downloading);
-}
-
-void ModelCatalog::finishNetworkRequest()
-{
-    QNetworkReply *reply = m_activeInstall->reply;
-    const QUrl redirect = reply->attribute(QNetworkRequest::RedirectionTargetAttribute).toUrl();
-    if (!redirect.isEmpty()) {
-        const QUrl target = reply->url().resolved(redirect);
-        reply->deleteLater();
-        m_activeInstall->reply = nullptr;
-        if (++m_activeInstall->redirectCount > MaximumRedirects || !acceptsRedirectUrl(target)) {
-            failActiveInstall(tr("Model download redirected to an untrusted host"));
-            return;
-        }
-        startRequest(target);
-        return;
-    }
-    writeAvailableData();
-    if (!m_activeInstall) return;
-    const int statusCode = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-    if (reply->error() != QNetworkReply::NoError || (!reply->url().isLocalFile() && (statusCode < 200 || statusCode >= 300))) {
-        const auto &file = m_activeInstall->files.at(m_activeInstall->fileIndex);
-        const QString fileName = QFileInfo(file.relativeName).fileName();
-        const QString role = file.role == "primary" ? tr("model")
-            : file.role == "companion" ? companionRole(m_activeInstall->request.category) : file.role;
-        const QString reason = statusCode > 0
-            ? tr("HTTP %1: %2").arg(statusCode).arg(reply->errorString()) : reply->errorString();
-        const QString error = tr("Could not download %1 %2: %3").arg(role, fileName, reason);
-        qWarning().noquote() << QStringLiteral("[Nukleus]") << error;
-        failActiveInstall(error);
-        return;
-    }
-    m_activeInstall->reply = nullptr;
-    reply->deleteLater();
-    m_activeInstall->partFile->close();
-    ++m_activeInstall->fileIndex;
-    if (m_activeInstall->fileIndex < m_activeInstall->files.size()) startInstall();
-    else completeInstall();
-}
-
-void ModelCatalog::writeAvailableData()
-{
-    const QByteArray data = m_activeInstall->reply->readAll();
-    if (!data.isEmpty() && m_activeInstall->partFile->write(data) != data.size()) {
-        failActiveInstall(tr("Could not save the model download"));
-    }
-}
-
-void ModelCatalog::completeInstall()
-{
-    if (!m_activeInstall) return;
-    const auto category = m_activeInstall->request.category;
-    QString referenceError;
-    if (!validateMmproj(category, m_activeInstall->request.mmprojModelId, &referenceError)) { failActiveInstall(referenceError); return; }
-    if (m_activeInstall->request.recommendedOptions
-        && !validateImageReferences(category, *m_activeInstall->request.recommendedOptions, &referenceError)) {
-        failActiveInstall(referenceError);
-        return;
-    }
-    if (!m_activeInstall->request.existingModelId.isEmpty() && m_activeInstall->request.recommendedOptions
-        && !protectRouting(m_activeInstall->request.existingModelId, &*m_activeInstall->request.recommendedOptions, &referenceError)) {
-        failActiveInstall(referenceError); return;
-    }
-    auto metadata = readMetadata(category);
-    if (!metadata) { failActiveInstall(tr("Could not read model metadata")); return; }
-    if (!m_activeInstall->request.existingModelId.isEmpty() && !QFileInfo(m_activeInstall->finalPath).isFile()) {
-        failActiveInstall(tr("The requested model is no longer installed")); return;
-    }
-    for (auto &file : m_activeInstall->files) {
-        bool alreadyExists = false;
-        if (!createHardLinkNoReplace(file.partPath, file.finalPath, &alreadyExists)) {
-            failActiveInstall(alreadyExists ? tr("A model file is already installed") : tr("Could not install a model file")); return;
-        }
-        file.published = true;
-    }
-    auto entry = metadata->value(m_activeInstall->fileName).toObject();
-    if (!m_activeInstall->legacyCompanion.isEmpty()) entry.insert("companionFileName", m_activeInstall->legacyCompanion);
-    entry.insert("companionFiles", m_activeInstall->companionFiles);
-    entry.insert("modelType", m_activeInstall->request.modelType);
-    if (m_activeInstall->request.recommendedOptions) entry.insert("recommendedOptions", *m_activeInstall->request.recommendedOptions);
-    if (m_activeInstall->request.explicitContent && category != ModelCategory::Upscaler && category != ModelCategory::Companion) entry.insert("explicitContent", *m_activeInstall->request.explicitContent);
-    if (m_activeInstall->request.displayName) entry.insert("displayName", m_activeInstall->request.displayName->trimmed());
-    if (m_activeInstall->request.mmprojModelId) entry.insert("mmprojModelId", *m_activeInstall->request.mmprojModelId);
-    if (category == ModelCategory::Companion) entry.insert("recommendedOptions", m_activeInstall->request.recommendedOptions.value_or(Nukleus::Protocol::defaultModelOptions("companion")));
-    metadata->insert(m_activeInstall->fileName, entry);
-    if (category == ModelCategory::LlmChat && m_activeInstall->request.recommendedOptions)
-        releaseExclusiveLlmRoles(*metadata, m_activeInstall->fileName, *m_activeInstall->request.recommendedOptions);
-    if (!writeMetadata(category, *metadata)) { failActiveInstall(tr("Could not save model metadata")); return; }
-    for (const auto &file : m_activeInstall->files) QFile::remove(file.partPath);
-    const auto id = categoryName(category) + ':' + m_activeInstall->fileName;
-    const auto installed = model(category, id);
-    const auto installId = m_activeInstall->request.installId;
-    m_activeInstall.reset();
-    if (installed) emit installFinished(installId, *installed);
-    else emit installFailed(installId, tr("Could not read the installed model"));
-}
-
-void ModelCatalog::failActiveInstall(const QString &errorMessage)
-{
-    if (!m_activeInstall) return;
-    const QString installId = m_activeInstall->request.installId;
-    QNetworkReply *reply = m_activeInstall->reply.data();
-    m_activeInstall->reply = nullptr;
-    if (reply) {
-        disconnect(reply, nullptr, this, nullptr);
-        reply->abort();
-        reply->deleteLater();
-    }
-    if (m_activeInstall->partFile) m_activeInstall->partFile->close();
-    for (const auto &file : m_activeInstall->files) {
-        QFile::remove(file.partPath);
-        if (file.published) QFile::remove(file.finalPath);
-    }
-    m_activeInstall.reset();
-    emit installFailed(installId, errorMessage);
-}
-
-void ModelCatalog::emitProgress(ModelInstallState state, qint64 bytesDownloaded, std::optional<qint64> totalBytes)
-{
-    if (m_activeInstall && m_activeInstall->fileIndex < m_activeInstall->files.size())
-        emit installProgress({m_activeInstall->request.installId, state, bytesDownloaded, totalBytes,
-            m_activeInstall->files.at(m_activeInstall->fileIndex).role});
-}
-
-bool ModelCatalog::removeCompanion(const QString& id, const QString& role, QString* error)
-{
-    const auto fail = [&](const QString& message) { if (error) *error = message; return false; };
-    const auto info = modelById(id);
-    if (!info || !info->companionFiles.contains(role))
-        return fail(tr("The requested companion is not installed"));
-    if (m_activeInstall && m_activeInstall->finalPath == info->filePath)
-        return fail(tr("Companion files are currently being installed for this model"));
-    const auto category = *categoryFromName(id.section(':', 0, 0));
-    auto metadata = readMetadata(category);
-    if (!metadata) return fail(tr("Could not read model metadata"));
-    const auto previous = *metadata;
-    const QString name = info->companionFiles.value(role).toString();
-    const QString path = companionPath(category, info->fileName, name);
-    if (path.isEmpty()) return fail(tr("Invalid companion path"));
-    auto files = info->companionFiles;
-    files.remove(role);
-    auto entry = metadata->value(info->fileName).toObject();
-    entry.insert("companionFiles", files);
-    if (role == info->companionRole) entry.remove("companionFileName");
-    metadata->insert(info->fileName, entry);
-    if (!writeMetadata(category, *metadata)) return fail(tr("Could not update model metadata"));
-    bool shared = false;
-    for (const auto& value : files) shared |= value.toString() == name;
-    if (!shared && QFileInfo::exists(path) && !QFile::remove(path)) {
-        if (!writeMetadata(category, previous)) return fail(tr("Could not remove companion or restore model metadata"));
-        return fail(tr("Could not remove the companion file"));
-    }
-    return true;
-}
-
-bool ModelCatalog::validateMmproj(ModelCategory category, const std::optional<QString>& id, QString* error) const
-{
-    if (!id) return true;
-    if (category != ModelCategory::LlmChat) {
-        if (error) *error = tr("Only LLM models may select an MMPROJ companion");
-        return false;
-    }
-    if (id->isEmpty()) return true;
-    const auto companion = model(ModelCategory::Companion, *id);
-    if (companion && companion->recommendedOptions.value("subtype") == "mmproj") return true;
-    if (error) *error = tr("Select an installed MMPROJ companion");
-    return false;
-}
+} // namespace nukleus

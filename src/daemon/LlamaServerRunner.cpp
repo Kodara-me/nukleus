@@ -1,69 +1,37 @@
 #include "LlamaServerRunner.h"
 
-#include <QFile>
-#include <QHostAddress>
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QNetworkReply>
-#include <QStandardPaths>
-#include <QTcpServer>
-#include <QUuid>
+#include <nukleus/protocol/Text.h>
 
-#ifdef Q_OS_LINUX
-#include <csignal>
-#include <sys/prctl.h>
-#endif
+#include <boost/asio/ip/tcp.hpp>
 
+#include <utility>
+
+namespace nukleus
+{
 namespace
 {
-constexpr int HealthPollMs = 250;
-constexpr qint64 MaximumReplyBytes = 1024 * 1024;
-constexpr int LogTailBytes = 4096;
+using namespace std::chrono_literals;
+constexpr auto HealthPollInterval = 250ms;
+constexpr std::size_t LogTailBytes = 4096;
 
-LlamaServerReply loadedReply()
+std::uint16_t freeLoopbackPort()
 {
-    LlamaServerReply reply;
-    reply.succeeded = true;
-    return reply;
+    using boost::asio::ip::tcp;
+    boost::asio::io_context context;
+    tcp::acceptor probe(context);
+    boost::system::error_code error;
+    if (probe.open(tcp::v4(), error)) return 0;
+    if (probe.bind({boost::asio::ip::address_v4::loopback(), 0}, error)) return 0;
+    const auto endpoint = probe.local_endpoint(error);
+    return error ? 0 : endpoint.port();
 }
+} // namespace
 
-quint16 freeLoopbackPort()
+LlamaServerRunner::LlamaServerRunner(boost::asio::io_context &context, std::string executable, std::chrono::milliseconds idle,
+                                     FinishedHandler finished)
+    : m_context(context), m_executable(std::move(executable)), m_idle(idle), m_finished(std::move(finished)),
+      m_healthTimer(context), m_idleTimer(context), m_timeout(context)
 {
-    QTcpServer probe;
-    return probe.listen(QHostAddress::LocalHost, 0) ? probe.serverPort() : 0;
-}
-}
-
-LlamaServerRunner::LlamaServerRunner(QString executable, int idleMs, QObject *parent)
-    : QObject(parent)
-    , m_executable(std::move(executable))
-{
-    qRegisterMetaType<LlamaServerReply>();
-    m_process.setProcessChannelMode(QProcess::MergedChannels);
-#ifdef Q_OS_LINUX
-    // A crashed daemon must not leave the model holding GPU memory.
-    m_process.setChildProcessModifier([] { ::prctl(PR_SET_PDEATHSIG, SIGTERM); });
-#endif
-    connect(&m_process, &QProcess::readyReadStandardOutput, this, [this] {
-        m_log = (m_log + m_process.readAllStandardOutput()).right(LogTailBytes);
-    });
-    connect(&m_process, &QProcess::finished, this, &LlamaServerRunner::handleProcessFinished);
-    connect(&m_process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
-        if (error == QProcess::FailedToStart && m_active)
-            fail(QStringLiteral("chat-failed"), tr("Could not start llama-server: %1").arg(m_process.errorString()));
-    });
-    m_healthTimer.setInterval(HealthPollMs);
-    connect(&m_healthTimer, &QTimer::timeout, this, &LlamaServerRunner::pollHealth);
-    m_idleTimer.setSingleShot(true);
-    m_idleTimer.setInterval(idleMs);
-    connect(&m_idleTimer, &QTimer::timeout, this, &LlamaServerRunner::stop);
-    m_timeout.setSingleShot(true);
-    connect(&m_timeout, &QTimer::timeout, this, [this] {
-        if (!m_active) return;
-        abortRequest();
-        m_process.kill();
-        fail(QStringLiteral("chat-timeout"), tr("The text chat did not finish in time"));
-    });
 }
 
 LlamaServerRunner::~LlamaServerRunner()
@@ -72,17 +40,9 @@ LlamaServerRunner::~LlamaServerRunner()
     stop();
 }
 
-bool LlamaServerRunner::isAvailable() const
-{
-    return !m_executable.isEmpty() && !QStandardPaths::findExecutable(m_executable).isEmpty();
-}
+bool LlamaServerRunner::isAvailable() const { return !files::findExecutable(m_executable).empty(); }
 
-bool LlamaServerRunner::isRunning() const
-{
-    return m_process.state() != QProcess::NotRunning;
-}
-
-void LlamaServerRunner::run(const LlamaServerLaunch &launch, const QJsonObject &body, int timeoutMs)
+void LlamaServerRunner::run(const LlamaServerLaunch &launch, const Json &body, std::chrono::milliseconds timeout)
 {
     m_idleTimer.stop();
     const bool reuse = isRunning() && m_ready && m_launch == launch;
@@ -90,16 +50,14 @@ void LlamaServerRunner::run(const LlamaServerLaunch &launch, const QJsonObject &
     if (!reuse) stop();
     m_active = true;
     m_body = body;
-    m_outputExceeded = false;
-    m_timeout.start(timeoutMs);
-    if (reuse) {
-        m_coldStart = false;
-        if (m_body.isEmpty()) finish(loadedReply());
-        else sendRequest();
-        return;
-    }
+    m_coldStart = !reuse;
+    m_timeout.start(timeout, [this] {
+        if (!m_active) return;
+        killProcess();
+        fail("chat-timeout", "The text chat did not finish in time");
+    });
+    if (reuse) { serve(); return; }
     m_launch = launch;
-    m_coldStart = true;
     m_startAttempts = 0;
     startProcess();
 }
@@ -107,23 +65,30 @@ void LlamaServerRunner::run(const LlamaServerLaunch &launch, const QJsonObject &
 void LlamaServerRunner::cancel()
 {
     if (!m_active) return;
-    abortRequest();
-    m_process.kill();
-    fail(QStringLiteral("chat-canceled"), tr("The text chat was canceled"));
+    killProcess();
+    fail("chat-canceled", "The text chat was canceled");
+}
+
+void LlamaServerRunner::killProcess()
+{
+    abortRequests();
+    m_ready = false; // A dying server is never reused.
+    if (m_process) m_process->kill();
 }
 
 void LlamaServerRunner::stop()
 {
     m_idleTimer.stop();
     m_healthTimer.stop();
-    abortRequest();
+    abortRequests();
     if (isRunning()) {
-        m_process.terminate();
-        if (!m_process.waitForFinished(5000)) {
-            m_process.kill();
-            m_process.waitForFinished(1000);
+        m_process->terminate();
+        if (!m_process->waitForExit(5s)) {
+            m_process->kill();
+            m_process->waitForExit(1s);
         }
     }
+    m_process.reset();
     m_ready = false;
 }
 
@@ -132,135 +97,136 @@ void LlamaServerRunner::startProcess()
     ++m_startAttempts;
     m_port = freeLoopbackPort();
     // The key stays out of the command line, which other local users can read.
-    m_keyDirectory = std::make_unique<QTemporaryDir>();
-    m_apiKey = QUuid::createUuid().toString(QUuid::Id128) + QUuid::createUuid().toString(QUuid::Id128);
-    QFile keyFile(m_keyDirectory->filePath(QStringLiteral("api-key")));
-    if (m_port == 0 || !m_keyDirectory->isValid() || !keyFile.open(QIODevice::WriteOnly)
-        || keyFile.write(m_apiKey.toUtf8()) != m_apiKey.size()) {
-        fail(QStringLiteral("chat-failed"), tr("Could not prepare llama-server"));
+    m_keyDirectory = std::make_unique<files::TemporaryDirectory>();
+    m_apiKey = files::randomHex(64);
+    const auto keyFile = m_keyDirectory->file("api-key");
+    if (m_port == 0 || m_apiKey.empty() || !m_keyDirectory->isValid() || !files::write(keyFile, m_apiKey)) {
+        fail("chat-failed", "Could not prepare llama-server");
         return;
     }
-    keyFile.close();
-    QStringList arguments{"--model", m_launch.modelPath, "--ctx-size", QString::number(m_launch.contextLength)};
-    arguments += m_launch.arguments;
-    arguments += {"--host", "127.0.0.1", "--port", QString::number(m_port), "--api-key-file", keyFile.fileName(),
-        "--no-webui", "--parallel", "1", "--jinja"};
+    StringList arguments{"--model", m_launch.modelPath, "--ctx-size", std::to_string(m_launch.contextLength)};
+    arguments.insert(arguments.end(), m_launch.arguments.begin(), m_launch.arguments.end());
+    for (const auto &argument : {std::string("--host"), std::string("127.0.0.1"), std::string("--port"), std::to_string(m_port),
+                                 std::string("--api-key-file"), files::toUtf8(keyFile), std::string("--no-webui"),
+                                 std::string("--parallel"), std::string("1"), std::string("--jinja")})
+        arguments.push_back(argument);
     m_log.clear();
     m_ready = false;
-    m_process.start(m_executable, arguments);
-    m_healthTimer.start();
+    const auto resolved = files::findExecutable(m_executable);
+    m_process = std::make_unique<ChildProcess>(m_context);
+    m_process->start({resolved.empty() ? files::fromUtf8(m_executable) : resolved, arguments},
+        [this](std::string_view bytes, bool) { m_log = text::tail(m_log.append(bytes), LogTailBytes); },
+        [this](const ProcessExit &exit) { handleExit(exit); });
+    scheduleHealthPoll();
 }
 
-QNetworkRequest LlamaServerRunner::request(const QString &path) const
+void LlamaServerRunner::scheduleHealthPoll()
 {
-    QNetworkRequest request(QUrl(QStringLiteral("http://127.0.0.1:%1%2").arg(m_port).arg(path)));
-    request.setRawHeader("Authorization", "Bearer " + m_apiKey.toUtf8());
-    request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
-    return request;
+    m_healthTimer.start(HealthPollInterval, [this] { pollHealth(); });
 }
 
 void LlamaServerRunner::pollHealth()
 {
-    if (m_healthReply || !isRunning()) return;
-    m_healthReply = m_network.get(request(QStringLiteral("/health")));
-    connect(m_healthReply, &QNetworkReply::finished, this, [this, reply = m_healthReply] {
-        reply->deleteLater();
-        // 503 while the model loads; connection errors until the listener is up.
-        if (!m_active || m_ready || reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() != 200) return;
-        m_ready = true;
-        m_healthTimer.stop();
-        if (m_body.isEmpty()) finish(loadedReply());
-        else sendRequest();
-    });
+    if (!isRunning()) return; // Its exit is about to be reported.
+    m_health = std::make_unique<LoopbackHttp>(m_context, LoopbackHttp::Request{m_port, "/health", m_apiKey},
+        [this](const LoopbackReply &reply) {
+            m_health.reset();
+            if (!m_active || m_ready) return;
+            // 503 while the model loads; connection errors until the listener is up.
+            if (reply.status != 200) { scheduleHealthPoll(); return; }
+            m_ready = true;
+            serve();
+        });
+}
+
+void LlamaServerRunner::serve()
+{
+    if (m_body.empty()) {
+        LlamaServerReply loaded;
+        loaded.succeeded = true;
+        finish(std::move(loaded));
+    } else {
+        sendRequest();
+    }
 }
 
 void LlamaServerRunner::sendRequest()
 {
-    m_reply = m_network.post(request(QStringLiteral("/v1/chat/completions")),
-                             QJsonDocument(m_body).toJson(QJsonDocument::Compact));
-    connect(m_reply, &QNetworkReply::readyRead, this, [this, reply = m_reply] {
-        if (reply->bytesAvailable() <= MaximumReplyBytes) return;
-        m_outputExceeded = true;
-        reply->abort();
-    });
-    connect(m_reply, &QNetworkReply::finished, this, [this, reply = m_reply] { handleReply(reply); });
+    m_request = std::make_unique<LoopbackHttp>(m_context,
+        LoopbackHttp::Request{m_port, "/v1/chat/completions", m_apiKey, json::dump(m_body)},
+        [this](const LoopbackReply &reply) {
+            m_request.reset();
+            if (m_active) handleReply(reply);
+        });
 }
 
-void LlamaServerRunner::handleReply(QNetworkReply *reply)
+void LlamaServerRunner::handleReply(const LoopbackReply &reply)
 {
-    reply->deleteLater();
-    if (!m_active || reply != m_reply) return;
-    m_reply.clear();
-    if (m_outputExceeded) {
-        fail(QStringLiteral("chat-output-too-large"), tr("The text chat reply exceeded 1 MiB"));
+    if (reply.tooLarge) { fail("chat-output-too-large", "The text chat reply exceeded 1 MiB"); return; }
+    if (reply.status == 0) {
+        fail("chat-failed", "llama-server request failed: " + reply.error + diagnostics());
         return;
     }
-    const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-    const QByteArray bytes = reply->readAll();
-    const QJsonObject object = QJsonDocument::fromJson(bytes).object();
-    const QJsonObject error = object.value("error").toObject();
-    if (status == 200 && !object.value("choices").toArray().isEmpty()) {
-        const QJsonObject choice = object.value("choices").toArray().first().toObject();
-        const QJsonObject usage = object.value("usage").toObject();
+    const Json object = json::parse(reply.body).value_or(Json());
+    const Json &error = json::member(object, "error");
+    const Json &choices = json::array(json::member(object, "choices"));
+    if (reply.status == 200 && !choices.empty()) {
+        const Json &choice = choices.front();
+        const Json &usage = json::member(object, "usage");
         LlamaServerReply result;
         result.succeeded = true;
-        result.content = choice.value("message").toObject().value("content").toString();
-        result.finishReason = choice.value("finish_reason").toString();
-        result.promptTokens = usage.value("prompt_tokens").toInt(-1);
-        result.completionTokens = usage.value("completion_tokens").toInt(-1);
-        finish(result);
-    } else if (status == 400 && error.value("type").toString() == QStringLiteral("exceed_context_size_error")) {
-        fail(QStringLiteral("chat-context-exceeded"), tr("The conversation needs %1 tokens but the context holds %2")
-             .arg(error.value("n_prompt_tokens").toInt()).arg(error.value("n_ctx").toInt()));
-    } else if (status != 0) {
-        const QString detail = error.value("message").toString(QString::fromUtf8(bytes.left(LogTailBytes)));
-        fail(QStringLiteral("chat-failed"), tr("llama-server returned HTTP %1: %2").arg(status).arg(detail));
+        result.content = json::toString(json::member(json::member(choice, "message"), "content"));
+        result.finishReason = json::toString(json::member(choice, "finish_reason"));
+        result.promptTokens = json::toInt(json::member(usage, "prompt_tokens"), -1);
+        result.completionTokens = json::toInt(json::member(usage, "completion_tokens"), -1);
+        finish(std::move(result));
+    } else if (reply.status == 400 && json::toString(json::member(error, "type")) == "exceed_context_size_error") {
+        fail("chat-context-exceeded",
+             "The conversation needs " + std::to_string(json::toInt(json::member(error, "n_prompt_tokens")))
+                 + " tokens but the context holds " + std::to_string(json::toInt(json::member(error, "n_ctx"))));
     } else {
-        fail(QStringLiteral("chat-failed"), tr("llama-server request failed: %1").arg(reply->errorString()) + diagnostics());
+        const auto detail = json::toString(json::member(error, "message"), std::string_view(reply.body).substr(0, LogTailBytes));
+        fail("chat-failed", "llama-server returned HTTP " + std::to_string(reply.status) + ": " + detail);
     }
 }
 
-void LlamaServerRunner::handleProcessFinished(int exitCode, QProcess::ExitStatus status)
+void LlamaServerRunner::handleExit(const ProcessExit &exit)
 {
-    m_log = (m_log + m_process.readAllStandardOutput()).right(LogTailBytes);
     const bool wasReady = m_ready;
+    m_process.reset();
     m_ready = false;
     m_healthTimer.stop();
+    m_idleTimer.stop();
     if (!m_active) return;
+    if (!exit.startError.empty()) { fail("chat-failed", "Could not start llama-server: " + exit.startError); return; }
+    abortRequests();
     // Another process may take the probed port before llama-server binds it; try a fresh one once.
-    if (!wasReady && m_startAttempts < 2 && m_log.contains("bind")) {
+    if (!wasReady && m_startAttempts < 2 && m_log.find("bind") != std::string::npos) {
         startProcess();
         return;
     }
-    abortRequest();
-    const QString reason = status == QProcess::NormalExit ? tr("exit code %1").arg(exitCode) : tr("crashed");
-    fail(QStringLiteral("chat-failed"), tr("llama-server stopped (%1)").arg(reason) + diagnostics());
+    const auto reason = exit.crashed ? std::string("crashed") : "exit code " + std::to_string(exit.code);
+    fail("chat-failed", "llama-server stopped (" + reason + ")" + diagnostics());
 }
 
-void LlamaServerRunner::abortRequest()
+void LlamaServerRunner::abortRequests()
 {
-    for (const auto &reply : {m_reply, m_healthReply}) {
-        if (!reply) continue;
-        reply->disconnect(this);
-        reply->abort();
-        reply->deleteLater();
-    }
-    m_reply.clear();
-    m_healthReply.clear();
+    m_request.reset();
+    m_health.reset();
 }
 
-QString LlamaServerRunner::diagnostics() const
+std::string LlamaServerRunner::diagnostics() const
 {
-    const QString log = QString::fromUtf8(m_log).trimmed();
-    return log.isEmpty() ? QString() : QLatin1Char('\n') + log;
+    const auto log = text::trimmed(m_log);
+    return log.empty() ? std::string() : "\n" + log;
 }
 
-void LlamaServerRunner::fail(const QString &code, const QString &message)
+void LlamaServerRunner::fail(std::string code, std::string message)
 {
     LlamaServerReply reply;
-    reply.errorCode = code;
-    reply.message = message;
-    finish(reply);
+    reply.errorCode = std::move(code);
+    reply.message = std::move(message);
+    finish(std::move(reply));
 }
 
 void LlamaServerRunner::finish(LlamaServerReply reply)
@@ -270,6 +236,7 @@ void LlamaServerRunner::finish(LlamaServerReply reply)
     m_timeout.stop();
     m_healthTimer.stop();
     reply.coldStart = m_coldStart;
-    if (isRunning() && m_ready) m_idleTimer.start();
-    emit finished(reply);
+    if (isRunning() && m_ready) m_idleTimer.start(m_idle, [this] { stop(); });
+    m_finished(reply);
 }
+} // namespace nukleus

@@ -1,0 +1,23 @@
+[
+{"step":"[\"--port\",\"0\"]","value":2},
+{"step":"[\"--port\",\"65536\"]","value":2},
+{"step":"[\"--port\",\"x\"]","value":2},
+{"step":"[\"--port\",\"-1\"]","value":2},
+{"step":"[\"--port\",\"\"]","value":2},
+{"step":"[\"--listen\",\"nowhere\"]","value":2},
+{"step":"[\"--listen\",\"\"]","value":2},
+{"step":"[\"--listen\",\"0.0.0.0\"]","value":1},
+{"step":"[\"--listen\",\"::\"]","value":1},
+{"step":"[\"--listen\",\"192.0.2.1\"]","value":1},
+{"step":"[\"--token-file\",\"/nonexistent/token\"]","value":2},
+{"step":"[\"--models-dir\",\"/tmp/x\"]","value":2},
+{"step":"[\"--config-dir\",\"/tmp/x\"]","value":2},
+{"step":"[\"--unknown\"]","value":1},
+{"step":"[\"--port\"]","value":1},
+{"step":"[\"--port=x\"]","value":2},
+{"step":"[\"-p\",\"3\"]","value":1},
+{"step":"[\"--token-file\"]","value":1},
+{"step":"an address that is not this machine's","value":1},
+{"step":"a port that is taken","value":1},
+{"step":"directories that cannot be created","value":1}
+]

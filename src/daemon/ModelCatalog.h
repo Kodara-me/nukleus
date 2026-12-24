@@ -1,15 +1,24 @@
 #pragma once
 
-#include <QList>
-#include <QHash>
-#include <QObject>
-#include <QUrl>
-#include <nukleus/PromptStyle.h>
-#include <nukleus/ModelRouting.h>
+#include "Download.h"
+#include "Files.h"
+#include "Timer.h"
+#include "Url.h"
 
+#include <nukleus/protocol/ModelOptions.h>
+#include <nukleus/protocol/ModelRouting.h>
+#include <nukleus/protocol/PromptStyle.h>
+
+#include <array>
+#include <functional>
+#include <memory>
 #include <optional>
-#include <QJsonObject>
+#include <string>
+#include <string_view>
+#include <vector>
 
+namespace nukleus
+{
 enum class ModelCategory
 {
     ImageGeneration,
@@ -21,137 +30,143 @@ enum class ModelCategory
 
 struct ModelInfo
 {
-    QString id;
-    QString name;
-    QString fileName;
-    qint64 fileSize = 0;
-    QString filePath;
-    QString companionFileName;
-    QString companionRole;
-    QJsonObject recommendedOptions;
-    QJsonObject companionFiles;
-    QString modelType = QStringLiteral("checkpoint");
+    std::string id;
+    std::string name;
+    std::string fileName;
+    std::int64_t fileSize = 0;
+    std::string filePath;
+    std::string companionFileName;
+    std::string companionRole;
+    Json recommendedOptions = Json::object();
+    Json companionFiles = Json::object();
+    std::string modelType = "checkpoint";
     bool explicitContent = false;
-    QList<Nukleus::PromptStyle> styles;
-    QString displayName;
-    QString mmprojModelId;
+    std::vector<PromptStyle> styles;
+    std::string displayName;
+    std::string mmprojModelId;
     // Animation models: required and attached roles whose file or shared companion is absent.
-    QStringList missingFiles;
-};
+    StringList missingFiles;
 
-Q_DECLARE_METATYPE(ModelInfo)
+    std::string option(std::string_view key) const { return json::toString(json::member(recommendedOptions, key)); }
+    // The path of the file attached to this model under a role; empty when there is none.
+    std::string attachedFile(std::string_view role) const;
+};
 
 struct ModelInstallRequest
 {
-    QString installId;
+    std::string installId;
     ModelCategory category = ModelCategory::ImageGeneration;
-    QUrl url;
-    std::optional<QUrl> companionUrl;
-    std::optional<QJsonObject> recommendedOptions = {};
-    QJsonObject companionUrls;
-    QString existingModelId;
-    QString modelType = QStringLiteral("checkpoint");
+    std::string url;
+    std::optional<std::string> companionUrl;
+    std::optional<Json> recommendedOptions;
+    Json companionUrls = Json::object();
+    std::string existingModelId;
+    std::string modelType = "checkpoint"; // Empty keeps the type of the existing model.
     std::optional<bool> explicitContent;
+    // Also accepts file:// URLs and HTTP sources on 127.0.0.1.
     bool allowLocalFiles = false;
-    std::optional<QString> displayName;
-    std::optional<QString> mmprojModelId;
-};
-
-enum class ModelInstallState
-{
-    Downloading,
-    Verifying
+    std::optional<std::string> displayName;
+    std::optional<std::string> mmprojModelId;
 };
 
 struct ModelInstallProgress
 {
-    QString installId;
-    ModelInstallState state = ModelInstallState::Downloading;
-    qint64 bytesDownloaded = 0;
-    std::optional<qint64> totalBytes;
-    QString fileRole = QStringLiteral("primary");
+    std::string installId;
+    std::int64_t bytesDownloaded = 0;
+    std::optional<std::int64_t> totalBytes;
+    std::string fileRole;
 };
 
-class ModelCatalog final : public QObject
+// The installed weights and their catalogue on disk, read at every call, and the single running installation.
+// Functions that can fail return false or nothing and explain why in error, which may be null.
+class ModelCatalog
 {
-    Q_OBJECT
-
 public:
-    explicit ModelCatalog(QObject *parent = nullptr);
-    ModelCatalog(QString rootPathOverride, bool allowInsecureTestUrls, QObject *parent = nullptr);
-    // Split layout: weights under modelsPath/<category>/, catalogue JSON files in catalogPath.
-    ModelCatalog(QString modelsPath, QString catalogPath, bool allowInsecureTestUrls, QObject *parent = nullptr);
-    ~ModelCatalog() override;
+    struct Events
+    {
+        std::function<void(const ModelInstallProgress &)> progress;
+        std::function<void(const std::string &installId, const ModelInfo &)> finished;
+        std::function<void(const std::string &installId)> canceled;
+        std::function<void(const std::string &installId, const std::string &error)> failed;
+    };
 
-    static QList<ModelCategory> categories();
-    static QString categoryName(ModelCategory category);
-    static QString companionRole(ModelCategory category);
-    static std::optional<ModelCategory> categoryFromName(const QString &name);
-    bool ensureStorage(QString *errorMessage = nullptr) const;
-    QList<ModelInfo> models(ModelCategory category) const;
-    std::optional<ModelInfo> model(ModelCategory category, const QString &id) const;
-    std::optional<ModelInfo> modelById(const QString &id) const;
-    bool install(const ModelInstallRequest &request, QString *errorMessage = nullptr);
-    bool remove(const QString &id, QString *errorMessage = nullptr);
-    bool removeCompanion(const QString& id, const QString& role, QString* error = nullptr);
-    void cancel(const QString &installId);
-    bool isInstalling() const;
-    // Trained LoRAs (lora.train): the file is first copied to the staging path in the companion directory,
-    // then registered by one synchronous call that never waits for, and is never blocked by, an installation.
+    // With an empty catalogPath, each category keeps its metadata.json beside its weights. Otherwise the split
+    // layout: weights under modelsPath/<category>/, catalogue JSON files in catalogPath.
+    ModelCatalog(boost::asio::io_context &context, files::Path modelsPath, files::Path catalogPath, Events events);
+    ~ModelCatalog();
+
+    static const std::array<ModelCategory, 5> &categories();
+    static std::string_view categoryName(ModelCategory category);
+    static std::optional<ModelCategory> categoryFromName(std::string_view name);
+    // The category an opaque model ID names.
+    static std::optional<ModelCategory> categoryOf(std::string_view id);
+
+    bool ensureStorage(std::string *error) const;
+    std::vector<ModelInfo> models(ModelCategory category) const;
+    std::optional<ModelInfo> model(ModelCategory category, std::string_view id) const;
+    std::optional<ModelInfo> modelById(std::string_view id) const;
+    // An installed companion of that subtype, or nothing.
+    std::optional<ModelInfo> companion(std::string_view id, std::string_view subtype) const;
+
+    bool install(const ModelInstallRequest &request, std::string *error);
+    void cancel(const std::string &installId);
+    bool isInstalling() const { return m_install != nullptr; }
+    bool remove(const std::string &id, std::string *error);
+    bool removeCompanion(const std::string &id, const std::string &role, std::string *error);
+    bool configure(const std::string &id, const Json &options, std::string *error, std::optional<bool> explicitContent = {},
+                   const std::optional<std::string> &displayName = {}, const std::optional<std::string> &mmprojModelId = {});
+    bool configureStyles(const std::string &id, const std::vector<PromptStyle> &styles, std::string *error);
+    std::optional<ModelRouting> routing(std::string *error) const;
+    bool configureRouting(const ModelRouting &routing, std::string *error);
+
+    // Trained LoRAs (lora.train): the file is first copied to the staging path in the companion directory, then
+    // registered by one synchronous call that never waits for, and is never blocked by, an installation.
     // Creates the companion directory when it is missing.
-    bool prepareTrainedLoraStaging(const QString &outputName, QString *stagingPath, QString *errorMessage = nullptr) const;
+    std::optional<files::Path> prepareTrainedLoraStaging(const std::string &outputName, std::string *error) const;
     // Installs the staged file as the companion <outputName>.safetensors of subtype lora, under exactly that
     // name: fails, with no numeric suffix, when an installed companion or a file being downloaded holds its base
     // name (ignoring case). On success the staged file is gone; on failure the catalogue is unchanged and the
     // staged file is left for the caller to remove.
-    std::optional<ModelInfo> registerTrainedLora(const QString &stagedPath, const QString &outputName, QString *errorMessage = nullptr);
+    std::optional<ModelInfo> registerTrainedLora(const files::Path &staged, const std::string &outputName, std::string *error);
     // Removes the staged files a crashed service left in the companion directory.
     void removeTrainedLoraLeftovers() const;
-    bool configure(const QString &id, const QJsonObject &options, QString *error = nullptr, std::optional<bool> explicitContent = {}, std::optional<QString> displayName = {}, std::optional<QString> mmprojModelId = {});
-    bool configureStyles(const QString &id, const QList<Nukleus::PromptStyle> &styles, QString *error = nullptr);
-    std::optional<Nukleus::ModelRouting> routing(QString *error = nullptr) const;
-    bool configureRouting(const Nukleus::ModelRouting &routing, QString *error = nullptr);
-
-signals:
-    void installProgress(const ModelInstallProgress &progress);
-    void installFinished(const QString &installId, const ModelInfo &model);
-    void installCanceled(const QString &installId);
-    void installFailed(const QString &installId, const QString &errorMessage);
 
 private:
-    struct InstallJob;
-    bool validateMmproj(ModelCategory category, const std::optional<QString>& id, QString* error) const;
-    bool validateImageReferences(ModelCategory category, const QJsonObject& options, QString* error) const;
-    QStringList sharedUses(const QString& id) const;
-    bool validateRoutingReferences(const Nukleus::ModelRouting &routing, QString *error) const;
-    void initializeRoutingOptions(Nukleus::ModelRouting &routing) const;
-    bool protectRouting(const QString &id, const QJsonObject *options, QString *error) const;
+    struct Install;
 
-    QString rootPath() const;
-    QString configurationPath() const;
-    QString directoryPath(ModelCategory category) const;
-    QString companionMetadataPath(ModelCategory category) const;
-    QString companionPath(ModelCategory category, const QString &primaryFileName, const QString &companionFileName) const;
-    std::optional<QJsonObject> readMetadata(ModelCategory category) const;
-    bool writeMetadata(ModelCategory category, const QJsonObject &metadata) const;
-    bool ensureDirectory(ModelCategory category, QString *errorMessage) const;
-    bool acceptsUrl(const QUrl &url) const;
-    bool acceptsRedirectUrl(const QUrl &url) const;
-    bool acceptsFileName(ModelCategory category, const QString &fileName) const;
-    QString fileNameForUrl(const QUrl &url) const;
-    void startInstall();
-    void startRequest(const QUrl &url);
-    void finishNetworkRequest();
-    void writeAvailableData();
+    bool validateMmproj(ModelCategory category, const std::optional<std::string> &id, std::string *error) const;
+    bool validateSharedReferences(ModelCategory category, const Json &options, std::string *error) const;
+    StringList sharedUses(std::string_view id) const;
+    // True when an installed LLM uses this companion as its MMPROJ.
+    bool isLlmProjector(std::string_view id) const;
+    bool validateRoutingReferences(const ModelRouting &routing, std::string *error) const;
+    void initializeRoutingOptions(ModelRouting &routing) const;
+    bool protectRouting(std::string_view id, const Json *options, std::string *error) const;
+
+    files::Path directory(ModelCategory category) const;
+    files::Path metadataPath(ModelCategory category) const;
+    files::Path routingPath() const;
+    // Empty when the relative name is not one the service itself would write.
+    files::Path companionPath(ModelCategory category, const std::string &primary, const std::string &relative) const;
+    std::optional<Json> readMetadata(ModelCategory category) const;
+    bool writeMetadata(ModelCategory category, const Json &metadata) const;
+    bool ensureDirectory(ModelCategory category, std::string *error) const;
+
+    bool addPrimaryFile(Install &install, const Json &metadata, std::string *error) const;
+    bool addAttachedFiles(Install &install, std::string *error) const;
+    void startNextFile();
+    void startDownload(const Url &url);
+    void finishDownload(const DownloadResult &result);
     void completeInstall();
-    void failActiveInstall(const QString &errorMessage);
-    void emitProgress(ModelInstallState state, qint64 bytesDownloaded = 0, std::optional<qint64> totalBytes = {});
+    void failInstall(const std::string &error);
+    void abandonInstall();
+    void reportProgress(std::int64_t received, std::optional<std::int64_t> total) const;
 
-    std::optional<QString> m_rootPathOverride;
-    std::optional<QString> m_catalogPath;
-    bool m_allowInsecureTestUrls = false;
-    class QNetworkAccessManager *m_networkManager;
-    std::unique_ptr<InstallJob> m_activeInstall;
+    boost::asio::io_context &m_context;
+    files::Path m_modelsPath;
+    files::Path m_catalogPath;
+    Events m_events;
+    std::unique_ptr<Install> m_install;
+    Timer m_installStart;
 };
-
-Q_DECLARE_METATYPE(ModelInstallProgress)
+} // namespace nukleus

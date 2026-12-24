@@ -1,93 +1,97 @@
 #pragma once
 
-#include <QJsonObject>
-#include <QMetaType>
-#include <QNetworkAccessManager>
-#include <QObject>
-#include <QPointer>
-#include <QProcess>
-#include <QStringList>
-#include <QTemporaryDir>
-#include <QTimer>
+#include "ChildProcess.h"
+#include "LoopbackHttp.h"
+#include "Timer.h"
 
+#include <nukleus/protocol/Json.h>
+#include <nukleus/protocol/ModelOptions.h>
+
+#include <chrono>
+#include <functional>
 #include <memory>
+#include <string>
 
-class QNetworkReply;
-
+namespace nukleus
+{
 // Launch settings of a llama-server process; a request with different settings restarts it.
 struct LlamaServerLaunch
 {
-    QString modelPath;
+    std::string modelPath;
     int contextLength = 0;
-    QStringList arguments; // Model layers, KV cache, attention, chat template and reasoning arguments.
+    StringList arguments; // Model layers, KV cache, attention, chat template and reasoning arguments.
     bool operator==(const LlamaServerLaunch &) const = default;
 };
 
 struct LlamaServerReply
 {
     bool succeeded = false;
-    QString content; // Raw assistant content; the daemon cleans it.
-    QString finishReason;
+    std::string content; // Raw assistant content; the daemon cleans it.
+    std::string finishReason;
     int promptTokens = -1;
     int completionTokens = -1;
     bool coldStart = false; // The request loaded the model.
-    QString errorCode;
-    QString message;
+    std::string errorCode;
+    std::string message;
 };
 
-// Owns one loopback llama-server child, keeps its model loaded between chat requests and
-// unloads it on demand or after an idle period.
-class LlamaServerRunner final : public QObject
+// Owns one loopback llama-server child, keeps its model loaded between chat requests and unloads it on demand or
+// after an idle period.
+class LlamaServerRunner
 {
-    Q_OBJECT
-
 public:
-    LlamaServerRunner(QString executable, int idleMs, QObject *parent = nullptr);
-    ~LlamaServerRunner() override;
+    using FinishedHandler = std::function<void(const LlamaServerReply &)>;
+
+    // The executable is a path, or a name looked up on PATH at each start.
+    LlamaServerRunner(boost::asio::io_context &context, std::string executable, std::chrono::milliseconds idle,
+                      FinishedHandler finished);
+    ~LlamaServerRunner();
+    LlamaServerRunner(const LlamaServerRunner &) = delete;
+    LlamaServerRunner &operator=(const LlamaServerRunner &) = delete;
+
     bool isAvailable() const;
-    bool isRunning() const;
-    // Starts or reuses the server, waits until it is healthy and posts one chat completion. An empty
-    // body only loads the model and reports success once it is ready.
-    void run(const LlamaServerLaunch &launch, const QJsonObject &body, int timeoutMs);
-    // Abandons the active request and kills the server; finished() reports chat-canceled.
+    bool isRunning() const { return m_process && m_process->isRunning(); }
+    // Starts or reuses the server, waits until it is healthy and posts one chat completion. An empty body only
+    // loads the model and reports success once it is ready.
+    void run(const LlamaServerLaunch &launch, const Json &body, std::chrono::milliseconds timeout);
+    // Abandons the active request and kills the server; the finished handler receives chat-canceled.
     void cancel();
     // Unloads the model synchronously; used before other GPU work and after the idle period.
     void stop();
 
-signals:
-    void finished(const LlamaServerReply &reply);
-
 private:
     void startProcess();
+    void scheduleHealthPoll();
     void pollHealth();
     void sendRequest();
-    void handleReply(QNetworkReply *reply);
-    void handleProcessFinished(int exitCode, QProcess::ExitStatus status);
-    void fail(const QString &code, const QString &message);
+    void serve();
+    void handleReply(const LoopbackReply &reply);
+    void handleExit(const ProcessExit &exit);
+    void killProcess();
+    void fail(std::string code, std::string message);
     void finish(LlamaServerReply reply);
-    void abortRequest();
-    QString diagnostics() const;
-    QNetworkRequest request(const QString &path) const;
+    void abortRequests();
+    std::string diagnostics() const;
 
-    QString m_executable;
-    QProcess m_process;
-    QNetworkAccessManager m_network;
-    QTimer m_healthTimer;
-    QTimer m_idleTimer;
-    QTimer m_timeout;
-    QPointer<QNetworkReply> m_reply;
-    QPointer<QNetworkReply> m_healthReply;
-    std::unique_ptr<QTemporaryDir> m_keyDirectory;
+    boost::asio::io_context &m_context;
+    std::string m_executable;
+    std::chrono::milliseconds m_idle;
+    FinishedHandler m_finished;
+    std::unique_ptr<files::TemporaryDirectory> m_keyDirectory;
+    std::unique_ptr<ChildProcess> m_process;
+    std::unique_ptr<LoopbackHttp> m_health;
+    std::unique_ptr<LoopbackHttp> m_request;
+    Timer m_healthTimer;
+    Timer m_idleTimer;
+    Timer m_timeout;
     LlamaServerLaunch m_launch;
-    QJsonObject m_body;
-    QString m_apiKey;
-    quint16 m_port = 0;
-    QByteArray m_log;
+    Json m_body;
+    std::string m_apiKey;
+    std::string m_log;
+    std::uint16_t m_port = 0;
     bool m_active = false;
     bool m_ready = false;
     bool m_coldStart = false;
-    bool m_outputExceeded = false;
     int m_startAttempts = 0;
 };
-
-Q_DECLARE_METATYPE(LlamaServerReply)
+} // namespace nukleus
