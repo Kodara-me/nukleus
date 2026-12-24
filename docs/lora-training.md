@@ -69,7 +69,7 @@ Result on that machine: torch `2.9.1+rocm7.2.1`, `torch.cuda.is_available()` tru
    components and settings already installed are kept):
 
    ```powershell
-   scripts\install-nukleus.ps1 -BuildDir build-msvc -QtDir C:\Qt\6.8.3\msvc2022_64 -LoraTrainer C:\Tools\sd-scripts
+   scripts\install-nukleus.ps1 -BuildDir build-msvc -LoraTrainer C:\Tools\sd-scripts
    ```
 
    The installer stores the path as `NUKLEUS_LORA_TRAINER`, opens the directory to the

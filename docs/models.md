@@ -93,19 +93,19 @@ VAE and the T5-XXL text encoder are shared companions selected by ID
 downloads the model and its attachments; optional files can be attached or
 removed later without downloading the model again. `models.list` reports the
 roles whose file or companion is absent in `missingFiles`; see
-[the protocol](protocol-v3.md#animation-models). The Manager's Animation branch
+[the protocol](protocol-v3.md#animation-models). Its page in the Manager
 is described in [Manager](manager.md#animation-models). To run an animation
 model see [Animating an image](jobs.md#animating-an-image).
 
 ```sh
-nukleus-manager add https://example.com/umt5-xxl-encoder-Q8_0.gguf --category companion --companion-type t5xxl --display-name "UMT5-XXL"
-nukleus-manager add https://example.com/wan2.2_i2v_low_noise_14B_Q4_K_M.gguf --category animation --display-name "Wan 2.2 I2V" \
+nukleusctl add https://example.com/umt5-xxl-encoder-Q8_0.gguf --category companion --companion-type t5xxl --display-name "UMT5-XXL"
+nukleusctl add https://example.com/wan2.2_i2v_low_noise_14B_Q4_K_M.gguf --category animation --display-name "Wan 2.2 I2V" \
     --vae-model companion:wan_2.1_vae.safetensors --text-encoder-model companion:umt5-xxl-encoder-Q8_0.gguf \
     --high-noise https://example.com/wan2.2_i2v_high_noise_14B_Q4_K_M.gguf \
     --lora-low-noise https://example.com/low_noise_lightx2v_4step.safetensors \
     --lora-high-noise https://example.com/high_noise_lightx2v_4step.safetensors
-nukleus-manager attach animation:wan2.2_i2v_low_noise_14B_Q4_K_M.gguf --lora-high-noise https://example.com/high_noise_lightx2v_4step.safetensors
-nukleus-manager attach animation:wan2.2_i2v_low_noise_14B_Q4_K_M.gguf --vae-model companion:other_vae.safetensors
+nukleusctl attach animation:wan2.2_i2v_low_noise_14B_Q4_K_M.gguf --lora-high-noise https://example.com/high_noise_lightx2v_4step.safetensors
+nukleusctl attach animation:wan2.2_i2v_low_noise_14B_Q4_K_M.gguf --vae-model companion:other_vae.safetensors
 ```
 
 `--vae-model` and `--text-encoder-model` are required for `add`; on `attach`,

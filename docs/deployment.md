@@ -9,10 +9,12 @@ The one-command install and the runtime tools the daemon needs are in the
 ## Installing the service
 
 ```sh
-sudo scripts/install-nukleus.sh --install-backend --binary build/src/nukleusd --manager-binary build/src/nukleus-manager
+sudo scripts/install-nukleus.sh --install-backend
 ```
 
-The installer uses port `9384`, preserves a valid existing bind/token configuration, installs the manager into the invoking user's `~/.local/bin` with an application-menu entry (`~/.local/share/applications`, icons under `~/.local/share/icons/hicolor` referenced by absolute path); `--desktop-shortcut` also adds a shortcut to the user's XDG desktop directory, or `--desktop-dir PATH` to another directory, and restarts updated installations. A LAN binding listens on both `127.0.0.1` and the selected IPv4 address. Loopback manager clients authenticate without a token; non-loopback clients require the shared LAN token. Configuration remains under `/etc/nukleus/`; system-service model data resolves to `/var/lib/nukleus/data/nukleus/models/`.
+It installs the executables of `build/src/`; `--binary`, `--cli-binary` (by default the `nukleusctl` beside `--binary`) and `--manager-binary` name others.
+
+The installer uses port `9384`, preserves a valid existing bind/token configuration, installs `nukleusctl` and the manager into the invoking user's `~/.local/bin` with an application-menu entry (`~/.local/share/applications`, icons under `~/.local/share/icons/hicolor` referenced by absolute path); `--desktop-shortcut` also adds a shortcut to the user's XDG desktop directory, or `--desktop-dir PATH` to another directory, and restarts updated installations. A LAN binding listens on both `127.0.0.1` and the selected IPv4 address. Loopback manager clients authenticate without a token; non-loopback clients require the shared LAN token. Configuration remains under `/etc/nukleus/`; system-service model data resolves to `/var/lib/nukleus/data/nukleus/models/`.
 
 To use the split layout, pass `--models-dir DIR --config-dir DIR` to the installer (or after `--` to the updater). The installer stores both in `nukleus.conf`, keeps them on later updates, creates the category and `catalog/` directories, and restricts the unit's `ReadWritePaths=` to them. When a storage directory belongs to a non-root group (for example a shared `/srv/lab` owned by `users`), the service joins that group instead of taking ownership. When a storage directory belongs to a group id that has no name on the host (for example after a system update renumbered its group), the installer stops before changing anything, names each directory and its group id, and suggests giving the tree a named group (`find TREE -gid ID -exec chgrp -h GROUP {} +`) or creating a group with that id (`groupadd -g ID NAME`). Copy an existing model tree first with:
 
@@ -22,6 +24,8 @@ scripts/migrate-nukleus-storage.sh --source OLD_MODELS --models-dir /srv/lab/mod
 
 Uninstalling, even with `--purge`, never removes the split storage directories.
 
+With SELinux enforcing, as on Fedora, nothing has to be configured: systemd runs the service in the `unconfined_service_t` domain, which reads and writes a storage tree under `/srv` or `/var` with its default labels, and the installer gives the program, configuration and unit files the labels of their location (`restorecon`). The unit's `ReadWritePaths=` and the ownership of the directories remain what limits the service.
+
 The Linux installer moves legacy models from `$XDG_DATA_HOME/kira-canvas/models/` during an upgrade. It aborts without changing either directory if both model roots already exist.
 
 ## Choosing the components
@@ -30,7 +34,7 @@ The installer handles two components, each chosen by a flag:
 
 | Flag | Installs |
 | --- | --- |
-| `--install-backend` | `nukleusd` with its `nukleus.service` unit, and the manager. Needs `--binary`, `--manager-binary` and a manager user (`SUDO_USER` or `--user-bin`). |
+| `--install-backend` | `nukleusd` with its `nukleus.service` unit, `nukleusctl` and the manager. Needs their executables and a manager user (`SUDO_USER` or `--user-bin`). |
 | `--install-web-service` | `nukleus-web` with its `nukleus-web.service` unit and the unprivileged `nukleus-web` account. Needs `--web-binary` (default `build/src/nukleus-web`) only. |
 
 A component is installed on a host when its unit is present under `/usr/lib/systemd/system`
@@ -74,9 +78,8 @@ from an elevated PowerShell.
 ### Prerequisites
 
 - A build (see [Build on Windows](../README.md#build-on-windows)): the executables are read from
-  `<BuildDir>\src` (default `build`), and the DLLs next to them are copied. `windeployqt` from
-  `-QtDir` (default: the Qt directory of `<BuildDir>\CMakeCache.txt`) adds the Qt runtime, so the
-  installed programs need neither the Qt nor the vcpkg directory on `PATH`.
+  `<BuildDir>\src` (default `build`), and the DLLs that vcpkg puts next to them are copied, so the
+  installed programs do not need the vcpkg directory on `PATH`.
 - The runtime tools, installed machine-wide: `sd-cli`, `llama-server`, `llama-completion` and
   `ffmpeg`. A service sees neither the installing user's `PATH` nor a user's profile, so the
   installer stores their absolute paths, taken from `-SdCli`, `-LlamaServer`, `-LlamaCompletion`
@@ -89,18 +92,18 @@ from an elevated PowerShell.
 ### Installing and updating
 
 ```powershell
-scripts\install-nukleus.ps1 -InstallBackend -InstallWebService -BuildDir build-msvc -QtDir C:\Qt\6.8.3\msvc2022_64
+scripts\install-nukleus.ps1 -InstallBackend -InstallWebService -BuildDir build-msvc
 ```
 
 The component rule is the Linux one: every component already installed is updated, a component
 that is not installed is added only by its flag, and a machine with nothing installed needs
-`-InstallBackend` (`nukleusd` and the manager), `-InstallWebService` (`nukleus-web`) or both.
+`-InstallBackend` (`nukleusd` and `nukleusctl`), `-InstallWebService` (`nukleus-web`) or both.
 
-Relative paths given to the path options (`-BuildDir`, `-QtDir`, `-ModelsDir`, `-ConfigDir`, `-SdCli`, `-LlamaServer`, `-LlamaCompletion`, `-Ffmpeg`, `-LoraTrainer`) are resolved against the current PowerShell location, and the stored paths are the absolute results. `-ModelsDir` and `-ConfigDir` must resolve to a path on a local drive (for example `D:\nukleus\models`); a network (UNC) path is refused.
+Relative paths given to the path options (`-BuildDir`, `-ModelsDir`, `-ConfigDir`, `-SdCli`, `-LlamaServer`, `-LlamaCompletion`, `-Ffmpeg`, `-LoraTrainer`) are resolved against the current PowerShell location, and the stored paths are the absolute results. `-ModelsDir` and `-ConfigDir` must resolve to a path on a local drive (for example `D:\nukleus\models`); a network (UNC) path is refused.
 
 | Option | Meaning |
 | --- | --- |
-| `-BuildDir`, `-QtDir` | Where the executables are, and the Qt installation for `windeployqt`. |
+| `-BuildDir` | Where the executables are. |
 | `-Listen ADDRESS` | LAN IPv4 address of the backend, added to the always-present `127.0.0.1`, on port `9384`. Needs a token. |
 | `-Token TOKEN` | LAN token, stored in `config\token`. Without it, the existing token is kept, and an interactive session gets a masked prompt; a non-interactive one stops before any change. |
 | `-ModelsDir DIR`, `-ConfigDir DIR` | Another weight directory and another configuration directory (the catalogue is `<ConfigDir>\catalog\`), always together. Created when missing, never emptied, their permissions kept apart from write access for the daemon's account. The token stays in `%ProgramData%\Nukleus\config\`. |
@@ -119,8 +122,12 @@ value of each service (tool paths, `NUKLEUS_LOG_FILE`, `TEMP` and `TMP` for the 
 `NUKLEUS_WEB_*` for the web service) are held by the Service Control Manager, and the installer
 is their only writer. A LAN listener gets an inbound Windows Firewall rule on the Private profile,
 scoped to the service's executable (`Nukleus`, `Nukleus web interface`); loopback has none, and a
-rule left by an earlier run is removed. The backend installation adds an all-users Start menu
-shortcut, "Nukleus Manager", that starts the manager with `--gui`.
+rule left by an earlier run is removed.
+
+The graphical manager runs on Linux only. On this machine, `nukleusctl.exe` in
+`%ProgramFiles%\Nukleus` [manages the models](manager.md#nukleusctl); a backend with a LAN listener
+can also be managed from the manager of a Linux computer. Updating version 0.6.0 removes the
+manager it installed, its Start menu shortcut and its Qt libraries.
 
 Running the installer again with a new build stops the services, replaces the executables and
 DLLs, keeps the listen addresses, tokens, storage directories and tool paths that no option
@@ -155,8 +162,8 @@ exit code.
 scripts\uninstall-nukleus.ps1
 ```
 
-stops and deletes both services and removes their firewall rules, the Start menu shortcut and
-`%ProgramFiles%\Nukleus`. It keeps `%ProgramData%\Nukleus` and any directory given by
+stops and deletes both services and removes their firewall rules, a Start menu shortcut left by
+version 0.6.0 and `%ProgramFiles%\Nukleus`. It keeps `%ProgramData%\Nukleus` and any directory given by
 `-ModelsDir` or `-ConfigDir`, and prints their paths. `-Purge` also removes
 `%ProgramData%\Nukleus`, after a prompt or with `-Yes`, and never a directory outside it.
 `-DryRun` prints the actions only.
@@ -175,9 +182,9 @@ deployments exist, the installer stops without changing either.
 
 Outside systemd, the daemon renames `$XDG_DATA_HOME/kira-service/` to
 `$XDG_DATA_HOME/nukleus/` at startup and refuses to start if both exist. The
-manager copies its saved connection and window settings from the former
-`Kira Service Manager` settings when it has none of its own; the old file is
-kept. Clients built against the SDK switch from `KiraServiceSdk`,
+manager takes its service from the former `Kira Service Manager` settings when it has
+none of its own, and [moves the key](manager.md#connection) to the keyring; the rest of the
+old file is kept. Clients built against the SDK switch from `KiraServiceSdk`,
 `KiraService::SDK` and `<kira/service/…>` to `NukleusSdk`, `Nukleus::SDK` and
 `<nukleus/…>`. The protocol and port `9384` are unchanged.
 
@@ -196,5 +203,5 @@ fetches and fast-forwards the current branch's upstream, configures and builds,
 runs CTest, then uses the existing systemd installer to preserve configuration and
 restart the service. Tracked changes, diverged branches, and build/test failures
 stop the update before installation. The restart interrupts active jobs.
-Build dependencies must already be available (Ardoise is used from its installed
-package or cloned by CMake at the pinned tag); sibling checkouts and `sd-cli` are not updated. See `--help` for build and installer options.
+The [build packages](../README.md#build) must already be installed, the ones of the new
+version included; `sd-cli` and the other runtime tools are not updated. See `--help` for build and installer options.

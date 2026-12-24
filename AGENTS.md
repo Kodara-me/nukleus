@@ -9,19 +9,24 @@
 
 ## Development rules
 
-- Nukleus is a C++20 Qt 6 backend project. Keep the daemon and native manager separate executables, and keep reusable image transport code in the installable SDK under `src/sdk/`.
+- Nukleus is a C++20 backend on Boost, with a graphical manager in C on GTK 4 and libadwaita. Nothing outside `src/sdk/` uses Qt; add no Qt or KDE dependency. Keep the daemon, the web service, `nukleusctl` and the manager separate executables.
+- `src/sdk/` is the Qt SDK of version 0.6.0, frozen until Kaimera leaves Qt. Do not change it, link it from another program or port new features to it. It is built only with `NUKLEUS_BUILD_QT_SDK=ON` or by an application that adds the directory, and must keep configuring on its own.
 - The daemon owns model storage, a single active HTTPS model installation, recommended model options, temporary jobs, and a FIFO execution queue for `sd-cli` image jobs. It never exposes service paths over WebSocket.
-- The manager supports GUI and `list`/`add`/`delete` CLI modes and is installed into the invoking user's `~/.local/bin`, with a user-owned application-menu entry, hicolor icons referenced by absolute path and an opt-in (`--desktop-shortcut`) desktop shortcut launching `--gui`; uninstall removes them. CLI remains local at `127.0.0.1:9384`. GUI uses the last authenticated Service/Host and Service/Token from QSettings, defaulting to loopback with no token. On startup connection/authentication failure or timeout, show a shared connection dialog accepting IPv4 or localhost and a masked key, building ws:// on fixed port 9384. Persist only after authentication; failure retains the draft and Cancel preserves saved settings. Do not repeatedly prompt during background reconnects. LAN connections require a configured listener/token and a trusted network. Browse remains a local-only import workflow.
-- Sources are organized under `src/daemon/`, `src/manager/`, and `src/sdk/`; the daemon and manager executable targets remain declared by `src/CMakeLists.txt`. Export `Nukleus::Protocol` and `Nukleus::SDK` from the SDK.
+- `nukleusctl` holds the `list`/`add`/`attach`/`delete` commands, on Linux and Windows, local at `127.0.0.1:9384` and without a key. `nukleus-manager` is the window only, on Linux; it accepts and ignores `--gui` and points any command to `nukleusctl`. Both are installed into the invoking user's `~/.local/bin`, the manager with a user-owned application-menu entry, hicolor icons referenced by absolute path and an opt-in (`--desktop-shortcut`) desktop shortcut; uninstall removes them. The entry's `StartupWMClass` is the application identifier, `me.kodara.NukleusManager`.
+- The manager uses the last authenticated host, loopback without a key by default. Its connection dialog accepts IPv4 or localhost and a masked key, and makes a ws:// address on fixed port 9384. It opens by itself only when the service refuses the key; an unreachable service shows a banner while the manager retries. Persist only after authentication; failure retains the draft and Cancel preserves the saved connection. LAN connections require a configured listener/token and a trusted network. Browse remains a local-only import workflow.
+- The LAN key of the manager lives in the session's keyring (libsecret) only. Never write it to a file or a log; without an unlocked keyring, ask for it in each session. A key found in a settings file of 0.6.0 or of Kira Service moves to the keyring after the first successful authentication, and only then leaves the file. Tests use an in-memory store and never the real keyring.
+- Sources are organized under `src/protocol/`, `src/service/`, `src/daemon/`, `src/client/`, `src/cli/`, `src/web/`, `src/manager/` and `src/sdk/`; every executable is built in `build/src/`, where the installers look for it.
+- The daemon and the web service run one `io_context` on one thread. Do not block it: slow work is asynchronous or in a child process.
+- `tests/protocol/` holds what a client observed from version 0.6.0. A difference is a change of protocol v3; never edit a record to make a test pass.
 - The daemon always listens on `127.0.0.1`; a configured LAN IPv4 address adds a second listener on the same port. Loopback authentication is tokenless; LAN authentication remains token-protected.
 - Preserve protocol v3 unless an explicit compatibility slice changes it. Canvas and other clients select opaque model IDs and submit work; Canvas may expose installation only for explicitly curated packages through the SDK, while the local manager remains the general model-management UI.
-- CMake installs the daemon to `libexec/nukleus/` and the manager to `bin/` under the selected prefix; the shell installer remains authoritative for systemd deployment and configuration.
-- CMake also installs SDK headers and static libraries and generates the `NukleusSdk` package. The SDK supports image operations, image.animate included.
+- CMake installs the daemon and the web service to `libexec/nukleus/`, and `nukleusctl` and the manager to `bin/` under the selected prefix; the shell installer remains authoritative for systemd deployment and configuration.
+- The Linux installation must work with SELinux enforcing and storage under `/srv`, without a policy module: the service runs in `unconfined_service_t`, and the installer restores the labels of what it installs.
 - Use `$XDG_DATA_HOME/nukleus/models/` with `upscale/`, `llm/`, `companion/` and `animation/` subdirectories. Generation models in the root also serve image.edit with reference-image conditioning. Never overwrite installed model files. Keep the legacy-root migration safe and non-merging.
 - `--models-dir`/`--config-dir` (always together) select the split layout: weights in `models-dir/{generation,upscale,llm,companion,animation}/` and the catalogue (`<category>.json` in the former metadata.json format, plus `model-routing.json`) in `config-dir/catalog/`. The weight tree may be shared with other applications and is never named after this service. `scripts/migrate-nukleus-storage.sh` copies a legacy tree into it without modifying the source or merging into non-empty destinations.
 - Linux systemd deployment keeps the `nukleus` account, `/etc/nukleus`, `/var/lib/nukleus`, `/run/nukleus`, and fixed port `9384`. Installer `--models-dir`/`--config-dir` store `NUKLEUS_MODELS_DIR`/`NUKLEUS_CONFIG_DIR` in nukleus.conf, preserved by updates, and render `RequiresMountsFor=` and `ReadWritePaths=` for the weight tree and catalogue only. A storage tree with a non-root group is shared: the service joins that group and directories receive setgid group write without recursive chown. Groups are resolved by numeric id: a storage directory whose group id has no name stops the installer before any change, the legacy migration included, with the path, the id and both fixes (`chgrp` to a named group or `groupadd -g`); never pass a placeholder or numeric id as a group name. The token remains in `/etc/nukleus`.
-- Windows deployment: `scripts/install-nukleus.ps1` and `scripts/uninstall-nukleus.ps1` (elevated PowerShell, `-DryRun` supported) register `nukleusd` as the service `nukleus` and `nukleus-web` as `nukleus-web`, each with automatic start, a virtual account (`NT SERVICE\nukleus`, `NT SERVICE\nukleus-web`) and restart after 5 seconds, from `%ProgramFiles%\Nukleus`, with data under `%ProgramData%\Nukleus` (`config\`, `models\`, `web\`, `logs\`, `tmp\`) and the split storage layout always used. The installer is the only writer of the service command line and `Environment` value, stores absolute runtime-tool paths and refuses any under a user profile, adds a Private-profile firewall rule only for a LAN listener, and keeps listen addresses, tokens, storage and tool paths on updates. The uninstaller keeps `%ProgramData%\Nukleus` and given storage directories unless `-Purge` is confirmed, and never removes a directory outside it. `tests/NukleusWindowsInstallerTest.ps1` runs both with `-DryRun`.
-- Nukleus was formerly Kira Service. Keep the rename migrations move-only and non-merging: the installer renames the `kira-service` account/group in place and moves `/etc/kira-service`, `/var/lib/kira-service` and `data/kira-service`, rewriting `KIRA_SERVICE_*` keys; the daemon renames `$XDG_DATA_HOME/kira-service`; the manager copies legacy `Kira Service Manager` settings only into empty settings. Refuse when both old and new locations exist.
+- Windows runs the daemon, the web service and `nukleusctl`, not the manager. Windows deployment: `scripts/install-nukleus.ps1` and `scripts/uninstall-nukleus.ps1` (elevated PowerShell, `-DryRun` supported) register `nukleusd` as the service `nukleus` and `nukleus-web` as `nukleus-web`, each with automatic start, a virtual account (`NT SERVICE\nukleus`, `NT SERVICE\nukleus-web`) and restart after 5 seconds, from `%ProgramFiles%\Nukleus`, with data under `%ProgramData%\Nukleus` (`config\`, `models\`, `web\`, `logs\`, `tmp\`) and the split storage layout always used. The installer is the only writer of the service command line and `Environment` value, stores absolute runtime-tool paths and refuses any under a user profile, adds a Private-profile firewall rule only for a LAN listener, and keeps listen addresses, tokens, storage and tool paths on updates. The uninstaller keeps `%ProgramData%\Nukleus` and given storage directories unless `-Purge` is confirmed, and never removes a directory outside it. `tests/NukleusWindowsInstallerTest.ps1` runs both with `-DryRun`.
+- Nukleus was formerly Kira Service. Keep the rename migrations move-only and non-merging: the installer renames the `kira-service` account/group in place and moves `/etc/kira-service`, `/var/lib/kira-service` and `data/kira-service`, rewriting `KIRA_SERVICE_*` keys; the daemon renames `$XDG_DATA_HOME/kira-service`; the manager reads legacy `Kira Service Manager` settings only when it has none of its own. Refuse when both old and new locations exist.
 - Shared VAE and LLM text encoders are assigned by opaque IDs; LLM MMPROJ uses a shared companion ID. Never copy/delete shared weights with a primary model. Keep legacy companionUrl, companionFileName, companionUrls/companionFiles and string metadata compatible without restoring removed CLIP/image-level mmproj controls or execution arguments. Legacy VAE/LLM attachments remain fallbacks. Existing attachment operations never redownload or overwrite the primary. Stage files and publish metadata atomically; cancellation/failure preserves an existing primary and recommendations. Do not perform SHA-256 download checks. Diffusion models use --diffusion-model and checkpoints use --model. Validate generation values/types before queuing, omit automatic sampler/scheduler flags, and preserve numeric precision. Never auto-apply numeric recommendedOptions to jobs, except for image.animate (below).
 - Build and run CTest after each slice. Keep README and CONTRIBUTING accurate.
 - Missing image-generation dimensions/steps use GenerationRequest defaults (1024×1024, 28), while supplied invalid values remain errors. Keep absent CFG at 7 and automatic backend choices omitted. An external VAE remains optional for complete checkpoints; never substitute numeric defaults for missing model weights.
@@ -80,17 +85,13 @@ never overwrite weights and keep companions scoped to the final primary name.
   lazy load; unload relies on the rule that every job not using llama-server
   stops it. Tests use the fake server and must never start a real one.
 
-- Link only the manager/UI tests to Ardoise::Widgets 0.1. FetchContent uses the
-  installed Ardoise package, otherwise clones tag v0.1.0; a local checkout is
-  selected with FETCHCONTENT_SOURCE_DIR_ARDOISE.
-  Keep daemon and SDK independent of the visual framework.
-- Use native OS title bars and window/dialog buttons; keep the Kira content theme.
-- Apply Ardoise::Theme only in GUI mode. Use the shared MainWindow/Dialog, panels,
-  tree and controls. Preserve the local CLI; GUI may connect to an authenticated LAN service.
-- Use a landscape model tree/details splitter with a fixed, non-resizable window
-  content size of 1100×640 logical pixels, excluding the native title bar. Restore
-  saved position but ignore previous sizes and maximized states. Persist
-  MainWindow/Geometry and MainWindow/ModelsSplitter with Qt.
+- The manager uses the plain libadwaita theme and widgets, with no custom colors: an
+  AdwNavigationSplitView with the models on the side and the options of the selected
+  one beside it, AdwDialog for forms and AdwAlertDialog for confirmations. It works
+  down to 360 pixels wide, in light and dark style, and with the keyboard alone.
+- Manager code is C17 in GObject style: g_autoptr ownership, asynchronous calls with
+  a GCancellable, no blocking call on the main loop. It speaks the protocol itself;
+  the C option rules must agree with src/protocol (nukleus-manager-rules-test).
 - Reuse one options form for installed model editing and the add/download modal.
   Confirm unsaved edits; wait for service acknowledgment before reporting Save.
 - Install one model (and optional companion) at a time globally. Refuse concurrent
@@ -121,9 +122,9 @@ never overwrite weights and keep companions scoped to the final primary name.
   recommended options or explicit-content control. Companion models expose only
   their VAE/mmproj/T5-XXL subtype; hide unrelated fields and recommendations hints.
 - Preserve legacy metadata.json companion strings and untouched entries when
-  adding object entries. Write atomically with QSaveFile; reject mutation on
+  adding object entries. Write atomically (temporary file, then rename); reject mutation on
   unreadable metadata. Keep existing models without recommendations usable.
-- Embed the manager PNG icon exports at startup in GUI mode. Keep generated master
+- Embed the manager PNG icon exports in the program. Keep generated master
   artwork and provenance under assets/icons; do not add runtime asset conversion.
 - Keep documentation in English. UI tests use isolated settings and disposable
   local service fixtures; never mutate live installed models to exercise tests.
@@ -183,7 +184,7 @@ arguments), exit code and up to 4096 trailing stderr characters in the job error
 message. This diagnostic intentionally exposes the submitting client's prompts
 and service-side model/output paths to that client only; successful results and
 model listings continue to omit service paths. Commands are displayed as POSIX
-shell-quoted text for diagnosis; execution still uses QProcess argument lists.
+shell-quoted text for diagnosis; execution still uses argument lists, never a shell.
 
 Image editing uses the additive protocol-v3 `image.edit` operation and capability.
 The SDK exposes `submitEdit(ImageGenerationRequest)` with nonempty instructions
@@ -209,14 +210,14 @@ Linux remote updates use `scripts/update-nukleus.sh` as the checkout owner:
 fetch and fast-forward the configured upstream, configure/build/test, then invoke
 the existing systemd installer with `sudo -n`. Keep installation gated on passing
 tests and retain existing installer configuration/model-preservation behavior.
-Sibling checkouts and sd-cli are not updated by this script.
+The runtime tools (sd-cli, llama.cpp, ffmpeg) are not updated by this script.
 
 
 ## Service-owned presets
 
-Manager Presets… uses a shared Ardoise tree with fixed Generation and Editing roots.
+Manager Presets… lists the presets under fixed Generation and Editing groups.
 Generation starts with Photorealism / Photoréalisme and Illustration. Add preset
-and Remove preset icon buttons under the tree add a preset (generated unique
+and Remove preset add a preset (generated unique
 `preset-…` ID, default bilingual names, unassigned, one identity portrait, empty
 prefixes) or remove the selected preset;
 Generation keeps 1–16 presets. Preset IDs are never edited. Presets have no
@@ -235,7 +236,7 @@ including manual edits; catalogue refresh must not replace them. Unassigned
 clears the assignment and snapshot.
 Keep only Save/Cancel buttons; await acknowledgment and discard drafts on Cancel.
 
-Store version-6 model-routing.json beside model metadata through QSaveFile:
+Store version-6 model-routing.json beside model metadata, written atomically:
 presets carry modelId/steps/cfgScale and the top-level `editingQualities` array
 carries each quality's id/name/nameFr/modelId/steps/cfgScale, boolean `default`
 and positivePrefix/negativePrefix strings (optional on read, empty when absent;
@@ -289,7 +290,7 @@ without Manager UI. Canvas consumes this configuration; deploy service first.
 
 ## Identity package contract
 
-The SDK IdentityPackage helper stores a compressed version-2 .kiraid ZIP:
+The IdentityPackage helper of the frozen Qt SDK stores a compressed version-2 .kiraid ZIP:
 manifest.json (type kira-identity, version 2), reference.png and optional ordered
 reference-2.png through reference-4.png. Store face/hair descriptions, seed
 metadata and generationPrompt/editPrompt instructions for using the references. Canvas generates portraits normally, then packages them locally through
@@ -341,8 +342,8 @@ install slot. Closing the form cancels the running installation; installed
 companions stay. Optional files attach/remove high-noise and LoRA roles and
 re-attach missing ones. CLI add/attach accept --high-noise, --lora-low-noise,
 --lora-high-noise, --vae-model and --text-encoder-model (both IDs required for
-add; one on attach keeps the other). The CLI lives in src/manager/ManagerCli.cpp
-so UI tests run it against their fake service.
+add; one on attach keeps the other). The CLI lives in src/cli/ModelCommands.cpp
+so its test runs it against a daemon of its own.
 
 image.animate runs `sd-cli -M vid_gen` on an installed animation model through
 the shared FIFO, unloading llama-server first. Its option table lives in the

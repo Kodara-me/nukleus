@@ -16,21 +16,22 @@ Nukleus is a Linux service that keeps your local AI models and runs image, video
 
 - **`nukleusd`** is the daemon. It owns the models, the queue and the WebSocket API on port `9384`.
 - **`nukleus-web`** is a small web service, a client of `nukleusd` like any other, for the local network. It listens on port `9385` and serves a responsive page that shows whether Nukleus is available and, when it is not, why, and lets you generate, edit and animate images. See [Web service](#web-service).
-- **`nukleus-manager`** is the administrator tool, a GUI and a CLI, that installs and configures models and presets.
-- **`NukleusSdk`** is the static C++/Qt client library (`Nukleus::SDK`) that speaks the protocol for you. Clients in other languages use [the protocol](docs/protocol-v3.md) directly.
+- **`nukleusctl`** is the command line that lists, installs and deletes the models of the local service, on Linux and Windows, without a graphical session.
+- **`nukleus-manager`** is the graphical administrator tool, a GNOME application for Linux, that installs and configures models and presets, on this computer or over the LAN.
+
+The daemon, the web service and `nukleusctl` are plain C++20 on Boost; the manager is written in C with GTK 4 and libadwaita. None of them uses Qt. `src/sdk/` keeps the former C++/Qt client library, [frozen](#the-frozen-qt-sdk), for the applications that still use it. Any other client uses [the protocol](docs/protocol-v3.md) directly.
 
 ## Install
 
 On Linux, one command builds the latest release, runs its tests and installs it
-as a systemd service with the manager in `~/.local/bin`:
+as a systemd service with `nukleusctl` and the manager in `~/.local/bin`:
 
 ```sh
 curl -fsSL https://github.com/jstmichel/nukleus/releases/latest/download/get-nukleus.sh | sh -s -- -- --install-backend
 ```
 
-It needs curl, git, CMake 3.24+, a C++20 compiler, Qt 6.5+ (Network,
-WebSockets, Widgets, SVG, LinguistTools), LibArchive and sudo; Ardoise is cloned by CMake
-when it is not installed. The installer asks where the service listens.
+It needs curl, sudo and the [build packages](#build), to be installed first; it
+installs none itself. The installer asks where the service listens.
 Installer options follow `--`, for example a loopback-only service with a
 desktop shortcut:
 
@@ -41,7 +42,7 @@ curl -fsSL https://github.com/jstmichel/nukleus/releases/latest/download/get-nuk
 The installer has two component flags, and a host with nothing installed needs at
 least one of them (`get-nukleus.sh` stops before downloading otherwise):
 
-- `--install-backend` installs `nukleusd` and the manager;
+- `--install-backend` installs `nukleusd`, `nukleusctl` and the manager;
 - `--install-web-service` installs the [web service](#web-service). A web-only host,
   such as a NAS next to the machine that runs `nukleusd`, takes
   `--install-web-service --web-listen ADDRESS --web-backend-host HOST --web-backend-token TOKEN`,
@@ -59,12 +60,13 @@ needs the runtime tools listed under
 ### Windows
 
 On Windows 11, `scripts\install-nukleus.ps1` installs the built daemon and web service as
-Windows services (`nukleus` and `nukleus-web`), started with the machine, and the manager with a
-Start menu entry. Build first (see [Build on Windows](#build-on-windows)), then run from an
-elevated PowerShell:
+Windows services (`nukleus` and `nukleus-web`), started with the machine, and the `nukleusctl`
+command. The graphical manager runs on Linux only; from there it also manages a Windows host over
+the LAN. Build first (see [Build on Windows](#build-on-windows)), then run from an elevated
+PowerShell:
 
 ```powershell
-scripts\install-nukleus.ps1 -InstallBackend -BuildDir build-msvc -QtDir C:\Qt\6.8.3\msvc2022_64 `
+scripts\install-nukleus.ps1 -InstallBackend -BuildDir build-msvc `
     -LlamaServer 'C:\Program Files\llama.cpp\llama-server.exe'
 ```
 
@@ -190,23 +192,23 @@ home directory: install manually built tools outside `/home` (for example
 `/usr/local/bin`) or point `NUKLEUS_LLAMA_SERVER`/`NUKLEUS_LLAMA_COMPLETION` at such a
 path. Manual Vulkan builds of llama.cpp also need the `spirv-headers` package.
 
-## First steps with the manager
+## First steps
 
 The installer starts the service. Check that it runs, then add a first model with
-the manager and list it. This example installs an upscaler; replace the URL with
-the model file you want (the manager downloads it and one installation runs at a
+`nukleusctl` and list it. This example installs an upscaler; replace the URL with
+the model file you want (the service downloads it and one installation runs at a
 time):
 
 ```sh
 systemctl status nukleus
-nukleus-manager add https://huggingface.co/owner/repo/resolve/main/model.gguf --category upscaler --display-name "Upscaler"
-nukleus-manager list
+nukleusctl add https://huggingface.co/owner/repo/resolve/main/model.gguf --category upscaler --display-name "Upscaler"
+nukleusctl list
 ```
 
-`nukleus-manager --gui` does the same in a window, with the model options. The
-manager connects to the local service without a token. See [Manager](docs/manager.md)
-for the GUI, every CLI command and the other categories, and [Models](docs/models.md)
-for companions and installation sources.
+**Nukleus Manager**, in the application menu, does the same in a window, with the
+model options. Both connect to the local service without a token. See
+[Manager](docs/manager.md) for the window and every command, and
+[Models](docs/models.md) for the categories, companions and installation sources.
 
 ## Writing a client
 
@@ -229,8 +231,15 @@ token. The service answers `authenticated`, `capabilities` and then
 Jobs then name a model `id` from that list. The complete message reference is in
 [Protocol v3](docs/protocol-v3.md).
 
-Clients written in C++ with Qt can use the SDK instead. Install it with
-`cmake --install build --prefix "$HOME/.local"`, then in `CMakeLists.txt`:
+### The frozen Qt SDK
+
+`src/sdk/` holds the C++/Qt client library of version 0.6.0 (`Nukleus::SDK`). It is
+kept as it is for the applications that still use it, gets no new feature and will be
+removed once they have left Qt; new clients use the protocol. It is the only part that
+needs Qt (6.5+, Network and WebSockets) and LibArchive, and it is not built by default.
+An application adds `src/sdk` to its own build with `add_subdirectory`, or installs the
+SDK from a build configured with `-DNUKLEUS_BUILD_QT_SDK=ON`
+(`cmake --install build --prefix "$HOME/.local"`), then in `CMakeLists.txt`:
 
 ```cmake
 find_package(NukleusSdk CONFIG REQUIRED)
@@ -267,14 +276,26 @@ jobs and reports their progress and binary results.
 
 ## Build
 
-Building from source needs CMake 3.24+, Ninja, a C++20 compiler, Qt 6.5+ (Network,
-WebSockets, Widgets, SVG, LinguistTools), LibArchive and
-[Ardoise](https://github.com/jstmichel/ardoise) 0.1, which CMake clones when it is
-not installed. To install Ardoise first, with one command:
+Building from source needs CMake 3.24+, Ninja, C and C++20 compilers, Boost 1.86+,
+nlohmann-json, libcurl, libpng and libjpeg, and for the manager GTK 4, libadwaita 1.6+,
+libsoup 3, json-glib and libsecret. On Fedora:
 
 ```sh
-curl -fsSL https://github.com/jstmichel/ardoise/releases/latest/download/get-ardoise.sh | sh
+sudo dnf install git cmake ninja-build gcc gcc-c++ boost-devel json-devel \
+    libcurl-devel libpng-devel libjpeg-turbo-devel \
+    libadwaita-devel libsoup3-devel json-glib-devel libsecret-devel \
+    xorg-x11-server-Xvfb util-linux-script
 ```
+
+On Arch Linux and its derivatives:
+
+```sh
+sudo pacman -S --needed base-devel git cmake ninja boost nlohmann-json curl libpng \
+    libjpeg-turbo libadwaita libsoup3 json-glib libsecret xorg-server-xvfb
+```
+
+The last packages are for the tests only: the window of the manager is tested on a
+virtual display, and that test is left out, with a warning, without `xvfb-run`. Then:
 
 ```sh
 cmake -S . -B build -G Ninja
@@ -282,20 +303,20 @@ cmake --build build
 ctest --test-dir build
 ```
 
-`cmake --install build --prefix "$HOME/.local"` installs the daemon under
-`libexec/nukleus/`, the manager under `bin/`, and the SDK with its headers. Use
-`scripts/install-nukleus.sh` for the complete systemd installation. Building
-against a local Ardoise checkout, the source layout and the tests are described in
-[CONTRIBUTING.md](CONTRIBUTING.md).
+`cmake --install build --prefix "$HOME/.local"` installs the daemon and the web service
+under `libexec/nukleus/`, and `nukleusctl` and the manager under `bin/`. Use
+`scripts/install-nukleus.sh` for the complete systemd installation.
+`-DNUKLEUS_BUILD_MANAGER=OFF` leaves the manager and its GNOME libraries out. The source
+layout and the tests are described in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ### Build on Windows
 
-Building on Windows needs Visual Studio 2022 Build Tools, Qt 6.8 (`msvc2022_64`), CMake, Ninja
-and libarchive from vcpkg. From a Visual Studio developer prompt:
+Building on Windows needs Visual Studio 2022 Build Tools, CMake, Ninja and vcpkg, which builds
+the libraries listed in `vcpkg.json` during the first configuration. From a Visual Studio
+developer prompt:
 
 ```bat
-cmake -S . -B build-msvc -G Ninja -DCMAKE_PREFIX_PATH=C:/Qt/6.8.3/msvc2022_64 ^
-    -DCMAKE_TOOLCHAIN_FILE=C:/vcpkg/scripts/buildsystems/vcpkg.cmake
+cmake -S . -B build-msvc -G Ninja -DCMAKE_TOOLCHAIN_FILE=C:/vcpkg/scripts/buildsystems/vcpkg.cmake
 cmake --build build-msvc
 ctest --test-dir build-msvc
 ```
@@ -306,7 +327,7 @@ PowerShell scripts with `-DryRun`.
 ## Documentation
 
 - [Protocol v3](docs/protocol-v3.md): the WebSocket protocol reference.
-- [Manager](docs/manager.md): the administrator GUI and the CLI.
+- [Manager](docs/manager.md): the graphical manager and the `nukleusctl` command line.
 - [Models](docs/models.md): categories, recommended options, image, animation and companion models, installation sources, storage layout.
 - [Jobs](docs/jobs.md): image generation and editing, upscaling, prompt enhancement, text chat, image animation.
 - [Presets and routing](docs/presets.md): generation presets, editing qualities and `model-routing.json`.

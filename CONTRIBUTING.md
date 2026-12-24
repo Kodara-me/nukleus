@@ -16,25 +16,24 @@ text.chat runs through two engines: a managed `llama-server` (default; set
 NUKLEUS_LLAMA_SERVER to override, NUKLEUS_LLAMA_SERVER_IDLE_SECONDS for the idle
 unload) and the llama-completion path above. `LlamaServerRunner` owns the
 server process. Tests never start the real server: `nukleus-fake-llama-server`
-(tests/FakeLlamaServer.cpp) records launches and requests and simulates slow
+(tests/fakes/FakeLlamaServer.cpp) records launches and requests and simulates slow
 loads, load failures, context overflow, crashes and hangs through marker files.
 
 `ffmpeg` is an optional runtime tool (set NUKLEUS_FFMPEG to override) that
 post-processes video jobs; `FfmpegRunner` owns its process and builds its
 arguments, and is meant to be reused by later post-processing steps. Tests never
-run the host's ffmpeg: the test binary points NUKLEUS_FFMPEG at a missing path,
-and animation tests use a POSIX fake ffmpeg that records its arguments and
-fails, hangs or refuses `-version` through marker files.
+run the host's ffmpeg or `sd-cli`: `nukleus-fake-tool` (tests/fakes/FakeTool.cpp)
+stands in for both, records its arguments and fails or hangs on request.
 
 `NUKLEUS_LORA_TRAINER` names the LoRA trainer (kohya-ss/sd-scripts with its `venv`) that `lora.train` runs;
 `LoraTrainerRunner` starts it through `ProcessTree`, which owns the trainer's whole process tree (a job
 object on Windows, a process group on Linux) and stops it at every end of a job. Tests never need the
-real trainer: `nukleus-fake-lora-trainer` (tests/FakeLoraTrainer.cpp) is copied into a fake trainer
+real trainer: `nukleus-fake-lora-trainer` (tests/fakes/FakeLoraTrainer.cpp) is copied into a fake trainer
 directory as the `venv` Python, records the arguments, environment and dataset it received, and fails,
 holds or leaves a child process running through control files. It needs no POSIX shell, so the
-`ServiceTest` cases that use it run on Windows too.
+tests that use it run on Windows too.
 
-Nukleus is a C++20 Qt 6 project. Build dependencies are CMake 3.24+, Ninja, a C++20 compiler, and Qt 6.5+ Network, WebSockets, and Widgets, SVG, and LinguistTools development packages, LibArchive, plus Ardoise 0.1 (installed, or cloned by CMake). `sd-cli` is required on a machine that performs image work; README's "Runtime tools on Arch Linux" lists the Vulkan AUR packages for `sd-cli` and llama.cpp. Tests never need them.
+The service, the web service and `nukleusctl` are C++20 on Boost (Asio, Beast, Process v2), nlohmann-json, libcurl, libpng and libjpeg. The manager is C17 on GTK 4, libadwaita, libsoup 3, json-glib and libsecret. None of them links Qt. The README's [Build](README.md#build) section lists the packages of each distribution. `sd-cli` is required on a machine that performs image work; README's "Runtime tools on Arch Linux" lists the Vulkan AUR packages for `sd-cli` and llama.cpp. Tests never need them.
 
 ```sh
 cmake -S . -B build -G Ninja
@@ -42,45 +41,61 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-On Windows the project builds with MSVC: install Visual Studio 2022 Build Tools with the C++ workload, CMake, Ninja, a Qt 6.8 `msvc2022_64` kit with the Qt WebSockets module, and LibArchive through vcpkg (`vcpkg install libarchive:x64-windows`). From an "x64 Native Tools" developer shell:
+Build with the sanitizers too when a change touches C or C++ code; CI does:
+
+```sh
+cmake -S . -B build/sanitizers -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+    -DCMAKE_C_FLAGS=-fsanitize=address,undefined -DCMAKE_CXX_FLAGS=-fsanitize=address,undefined
+```
+
+It needs Fedora's `libasan` and `libubsan` packages. `NUKLEUS_BUILD_MANAGER=OFF` leaves the manager out, and `NUKLEUS_BUILD_QT_SDK=ON` adds the frozen Qt SDK and its test, which need Qt 6.5+ and LibArchive.
+
+On Windows the project builds with MSVC: install Visual Studio 2022 Build Tools with the C++ workload, CMake, Ninja and vcpkg, which provides the libraries of `vcpkg.json`. From an "x64 Native Tools" developer shell:
 
 ```sh
 cmake -S . -B build-msvc -G Ninja -DCMAKE_BUILD_TYPE=Debug ^
-    -DCMAKE_PREFIX_PATH=C:/Qt/6.8.3/msvc2022_64 ^
     -DCMAKE_TOOLCHAIN_FILE=C:/vcpkg/scripts/buildsystems/vcpkg.cmake
 cmake --build build-msvc
 ctest --test-dir build-msvc --output-on-failure
 ```
 
-Put the Qt kit's `bin` directory on `PATH` to run the executables and tests from the build directory. The Linux installer tests are not registered on Windows, and the `ServiceTest` cases that need a POSIX shell or POSIX permissions skip with their reason. The `NUKLEUS_SD_CLI`, `NUKLEUS_LLAMA_SERVER`, `NUKLEUS_LLAMA_COMPLETION` and `NUKLEUS_FFMPEG` variables name the runtime tools when they are not on `PATH`.
+The manager and the Linux installer tests are not built or registered on Windows. The `NUKLEUS_SD_CLI`, `NUKLEUS_LLAMA_SERVER`, `NUKLEUS_LLAMA_COMPLETION` and `NUKLEUS_FFMPEG` variables name the runtime tools when they are not on `PATH`.
 
-Run the daemon with `./build/src/nukleusd`. Run the administrator UI with `./build/src/nukleus-manager --gui`, or exercise the manager CLI with `./build/src/nukleus-manager --help`. Use the root installer only for Linux systemd deployments.
+Run the daemon with `./build/src/nukleusd`. Run the manager with `./build/src/nukleus-manager` and the command line with `./build/src/nukleusctl --help`. Use the root installer only for Linux systemd deployments.
 
-Manager GUI connection settings are local QSettings keys `Service/Host` and
-`Service/Token`. On startup it tries those settings (loopback/empty key by default)
-and opens ServiceConnectionDialog on connection/authentication failure or a
-10-second timeout. IPv4/localhost input constructs ws:// on port 9384; credentials
-are saved only after authentication. Cancel restores the previous configuration;
-background reconnects do not reopen the prompt. CLI does not load GUI settings.
-Local Browse streaming is unchanged and cannot import from a remote Manager.
-ManagerUiTest covers invalid hosts, failed attempts, authentication, persistence,
-restored settings, Cancel and startup prompting with disposable WebSocket fixtures.
+The manager keeps its host and window size in `nukleus-manager/settings.ini` of the
+configuration directory, and its key in the session's keyring only (`manager-keys`), never
+in a file. It reads the settings files of version 0.6.0 and of Kira Service, and removes the
+key from them once the keyring holds it. The host accepted last is tried at startup, loopback
+without a key by default; the connection dialog opens by itself only when the service refuses
+the key, and reconnections in the background never open it. IPv4 or `localhost` input makes a
+`ws://` address on port 9384, saved only after authentication. `nukleusctl` reads none of it.
+Tests use the key store of `tests/manager/memory-keys.c` and never reach the real keyring.
 
 Image editing uses image-generation models and their existing weights/companions through image.edit. The same generation IDs work for both operations, without an eligibility flag or a separate model category.
 
-Sources are organized under `src/daemon/`, `src/manager/`, `src/service/`, `src/sdk/`
-and `src/web/`.
-The executable targets remain declared by `src/CMakeLists.txt`, so their
-build paths remain under `build/src/`.
+Sources are organized by program and by library:
 
-`src/service/` is the static library `nukleus-service`, linked by `nukleusd` and
-`nukleus-web`. `LogFile` writes the messages to `NUKLEUS_LOG_FILE` with a 10 MiB
-rotation, on every platform, and `report()` sends the programs' own start and failure
-messages there or to their usual stream. `ServiceHost` is how an executable runs under
+| Directory | Content |
+| --- | --- |
+| `src/protocol/` | Protocol v3 in standard C++: message types, validation, model options, routing |
+| `src/service/` | What the C++ programs share: files, child processes, timers, logs, URLs, WebSocket, command line, Windows service host |
+| `src/daemon/` | `nukleusd` |
+| `src/client/` | The client side of the protocol, for `nukleusctl` and `nukleus-web` |
+| `src/cli/` | `nukleusctl` |
+| `src/web/` | `nukleus-web` and its page |
+| `src/manager/` | `nukleus-manager`, in C |
+| `src/sdk/` | The frozen Qt SDK |
+
+Every executable is built in `build/src/`, where the installers look for it.
+
+`src/service/` is the static library `nukleus-service`. `Log` writes the messages to
+`NUKLEUS_LOG_FILE` with a 10 MiB
+rotation, on every platform, or to their usual stream. `ServiceHost` is how an executable runs under
 the Windows Service Control Manager (`WindowsServiceHost.cpp`, compiled on Windows only):
-created right after the `QCoreApplication`, it reports Start Pending, Running, and Stopped
+it reports Start Pending, Running, and Stopped
 (with a service-specific exit code after a failed start), and turns a Stop or shutdown
-request into `QCoreApplication::quit()` on the main thread. From a console it does nothing
+request into the program's own stop on the main thread. From a console it does nothing
 and the executable behaves as before; outside Windows it is an empty class. Registering
 and removing the services is the installer's work, not the executables'.
 
@@ -89,10 +104,10 @@ To install only the built executables into a CMake prefix, run
 `scripts/install-nukleus.sh` when a complete Linux systemd installation
 is required.
 
-The SDK targets are `Nukleus::Protocol` and `Nukleus::SDK`. A source
-checkout can add `src/sdk` directly, while installed consumers use
-`find_package(NukleusSdk CONFIG REQUIRED)`. The SDK owns WebSocket and
-protocol behavior; applications own settings, files, and UI messages. Keep
+`src/sdk` is the Qt SDK of version 0.6.0, frozen until Kaimera leaves Qt: do not change
+it, link it from the other programs or add features to it. Its targets are
+`Nukleus::Protocol` and `Nukleus::SDK`; Kaimera adds the directory to its own build, and
+installed consumers use `find_package(NukleusSdk CONFIG REQUIRED)`. Keep
 protocol v3 compatible. Model management preserves optional companion metadata
 for Image-generation VAE. LLM MMPROJ files are separately installed Companion entries.
 The SDK install method accepts an optional companion URL instead of a SHA-256
@@ -104,33 +119,31 @@ The legacy VAE GUI exposes this via Optional files; the compatibility CLI expose
 
 ## Web service
 
-`nukleus-web` (`src/web/`) is a third executable beside `nukleusd` and
-`nukleus-manager`, installed by CMake to `libexec/nukleus/`. It is a minimal
-HTTP/1.1 server on `QTcpServer` (`HttpServer`) with the access checks and request
-limits of its specification, a `BackendLink` that holds its one `Nukleus::SDK`
-connection to `nukleusd` and reconnects, and a front-end of plain HTML, CSS and
-JavaScript in `src/web/ui/`, compiled into the executable as Qt resources: no
+`nukleus-web` (`src/web/`) is installed by CMake to `libexec/nukleus/`. It is a minimal
+HTTP/1.1 server on Boost.Beast (`HttpServer`) with the access checks and request
+limits of its specification, a `Backend` that holds its one connection to `nukleusd`
+and reconnects, and a front-end of plain HTML, CSS and
+JavaScript in `src/web/ui/`, compiled into the executable by `EmbedFiles.cmake`: no
 framework and no build step. Source and `Host` checks live in `HostRules`.
 
 Run it from the build with `./build/src/nukleus-web`; `NUKLEUS_WEB_LISTEN`,
 `NUKLEUS_WEB_BACKEND_HOST` and `NUKLEUS_WEB_BACKEND_TOKEN_FILE` configure it (see the
-README). `nukleus-web-test` runs the service against an in-process fake `nukleusd`
-and drives the HTTP API from loopback with `QTcpSocket`, so tests never start the real
+README). `nukleus-web-test` runs the service against a `nukleusd` of its own with fake tools
+and drives the HTTP API from loopback, so tests never reach an installed
 service; the source-address check is tested through its classification function,
 since CI has no non-loopback peer, and the timeouts through a configurable interval.
 Check the page by hand at 360 px wide and on a phone browser when the front-end
 changes.
 
-## Shared manager UI
+## Presets
 
 ModelRouting Protocol types carry English/French labels, preset prefixes
 and one ModelAssignment (model plus optional Steps/CFG snapshot) per preset and
-per fixed editing quality (Fast/Balanced/Quality, exactly one the default). Use the shared Ardoise TreeView with fixed Generation/Editing
-branches: 1–16 presets under Generation (starting with Photorealism and
-Illustration); the three editing qualities under
-Editing, each with its own prefixes. Add/Remove
-preset buttons below the tree create a preset with a generated `preset-…` ID or
-remove the selected one; the tree cannot drag, reorder or reparent entries.
+per fixed editing quality (Fast/Balanced/Quality, exactly one the default). The
+presets dialog lists 1–16 presets under Generation (starting with Photorealism and
+Illustration) and the three editing qualities under
+Editing, each with its own prefixes. A preset is created with a generated `preset-…` ID;
+entries cannot be reordered.
 Selecting a preset shows its English/French names, Model/Steps/CFG and prefixes;
 selecting an editing quality shows Model/Steps/CFG, its prefixes and its Default
 quality checkbox. Model changes initialize the pair
@@ -168,14 +181,12 @@ and consumer tests compile consistently on Windows.
 Preserve legacy per-model style APIs/metadata without their management UI.
 Deploy service first.
 
-CMake obtains Ardoise 0.1 through `FetchContent`: an installed `Ardoise` package
-is used when found (for example in `~/.local`, or through `CMAKE_PREFIX_PATH`);
-otherwise tag `v0.1.0` is cloned from https://github.com/jstmichel/ardoise.
-Develop against a local checkout with
-`-DFETCHCONTENT_SOURCE_DIR_ARDOISE=/path/to/ardoise`. Only the
-manager and its UI tests link `Ardoise::Widgets`; embedded SDK consumers do not
-acquire GUI dependencies. Theme and window icons are initialized only in GUI
-mode. Original icon artwork and prebuilt PNG sizes are committed under
+## Manager
+
+The manager is a libadwaita application with the plain theme of the platform, in GObject C
+with two-space GNU style. `nukleus-manager-core` holds its code for the program and its tests.
+`manager-rules` repeats in C the option rules of `src/protocol`; `nukleus-manager-rules-test`
+compares both on the same inputs, so change them together. Original icon artwork and prebuilt PNG sizes are committed under
 `assets/icons/`; no image conversion tools are required to build or run.
 
 Manager options use one category-aware form in the details panel and download
@@ -194,38 +205,32 @@ means a complete checkpoint; choose diffusion explicitly for standalone UNets.
 File downloads stage before publication; failures/cancellation preserve an existing
 primary and its recommendations, and remove new partial files. Referenced companion
 files must be readable and within the primary’s companion directory. Writes preserve
-untouched entries and use QSaveFile. Invalid/unreadable JSON blocks mutation
+untouched entries and go through a temporary file and an atomic rename. Invalid/unreadable JSON blocks mutation
 instead of overwriting metadata. Do not edit users' installed files for tests.
 
-The tests create disposable model stores and local HTTP/WebSocket servers.
-They cover modular execution flags, companion attachment/persistence/deletion,
-download rollback, old metadata, SDK requests and the manager’s optional-file dialog.
-The systemd installer test requires Linux (GNU stat/script); on macOS run the full
-suite to identify platform limits, then use
-`ctest --test-dir build --output-on-failure -E '^nukleus-installer-test$'`
-for the portable checks.
-Run them with local networking permitted. The unavailable-manager CLI check is
-skipped if a real service already responds on port 9384. UI tests isolate
-QSettings and use the offscreen platform. For visual review:
+The tests create disposable model stores and local HTTP/WebSocket servers, on ports of
+their own; run them with local networking permitted. The main ones:
+
+- `nukleus-behavior-test` plays scenarios against a real `nukleusd` with fake tools and
+  compares what a client observes with `tests/protocol/`, recorded from version 0.6.0.
+  A difference is a change of protocol v3: do not edit a record to make a test pass.
+- `nukleus-service-test`, `nukleus-cli-test` and `nukleus-web-test` cover the daemon's
+  code, `nukleusctl` and the web service.
+- `nukleus-manager-rules-test` and `nukleus-manager-window-test-*` cover the manager; the
+  second runs the window under `xvfb-run`, without a session bus.
+- `nukleus-installer-test` and the other script tests install into temporary directories.
+
+For a visual review of the manager:
 
 ```sh
 mkdir -p /tmp/nukleus-manager-review
-QT_QPA_PLATFORM=offscreen NUKLEUS_MANAGER_SCREENSHOT_DIR=/tmp/nukleus-manager-review ./build/tests/nukleus-manager-ui-test
-QT_QPA_PLATFORM=offscreen QT_SCALE_FACTOR=2 NUKLEUS_MANAGER_SCREENSHOT_DIR=/tmp/nukleus-manager-review ./build/tests/nukleus-manager-ui-test
+NUKLEUS_SCREENSHOTS=/tmp/nukleus-manager-review ctest --test-dir build -R manager-window
 ```
 
-Validate the fixed 1100 × 640 content size (excluding the native title bar),
-confirm the window cannot be resized, and review the add-model modal. Qt-only
-manager UI code follows the framework's cross-platform behavior; the existing
-service deployment, CLI and model-file commit operations retain their platform
-requirements. Check available platforms and report any untested ones.
+Check a change of the window at 360 px wide, in light and dark style and with the keyboard
+alone.
 
-Manager windows and dialogs use native platform title bars and buttons while
-keeping the Kira content theme. Window movement/resizing is handled by the OS;
-verify actual decorations on each target desktop in addition to offscreen tests.
-
-Generation option validation and backend arguments are covered by a disposable
-POSIX fake sd-cli fixture: no installed model or GPU is used. Tests cover automatic
+Generation option validation and backend arguments are covered by a fake sd-cli: no installed model or GPU is used. Tests cover automatic
 and explicit sampler/scheduler, CFG precision, malformed/out-of-range options,
 prompt-only requests with default dimensions/steps/CFG and no companions,
 VAE arguments for direct and uploaded-input jobs, and result
@@ -286,7 +291,7 @@ arguments), exit code and up to 4096 trailing stderr characters in the job error
 message. This diagnostic intentionally exposes the submitting client's prompts
 and service-side model/output paths to that client only; successful results and
 model listings continue to omit service paths. Commands are displayed as POSIX
-shell-quoted text for diagnosis; execution still uses QProcess argument lists.
+shell-quoted text for diagnosis; execution still uses argument lists, never a shell.
 
 Image editing uses the additive protocol-v3 `image.edit` operation and capability.
 The SDK exposes `submitEdit(ImageGenerationRequest)` with nonempty instructions
@@ -311,14 +316,13 @@ It runs `git fetch --prune`, `git pull --ff-only`, CMake configure/build, CTest,
 and the existing systemd installer through `sudo -n`. Configure the branch's
 upstream first and commit or stash tracked changes. Untracked files are retained;
 Git refuses a pull that would overwrite them. Dependencies must already be
-installed; Ardoise is used from its installed package or cloned by CMake at the
-pinned tag. Sibling repositories and `sd-cli` are not updated.
+installed. `sd-cli` and the other runtime tools are not updated.
 
 ```sh
 ssh user@service-host '/path/to/nukleus/scripts/update-nukleus.sh'
-# Custom build directory and Ardoise checkout:
+# Custom build directory and libraries installed elsewhere:
 scripts/update-nukleus.sh --build-dir build-release \
-  --cmake-arg -DFETCHCONTENT_SOURCE_DIR_ARDOISE=/path/to/ardoise
+  --cmake-arg -DCMAKE_PREFIX_PATH=/opt/boost
 ```
 
 New build directories use Ninja and Release; existing CMake cache settings remain
@@ -342,11 +346,11 @@ the checkout may already have advanced to the fetched revision.
 
 ## Identity portrait packages
 
-The SDK IdentityPackage helper packages one to four ordered PNG references, face
+The IdentityPackage helper of the frozen Qt SDK packages one to four ordered PNG references, face
 and hair prompts, generation/edit usage prompts and seed metadata locally as a version-2 .kiraid ZIP. It contains
 manifest.json (type kira-identity, version 2) and reference PNGs only.
 Canvas exports it with a native Save dialog and atomic QSaveFile.
-LibArchive remains the archive dependency; no identity extraction environment
+LibArchive is a dependency of that SDK only; no identity extraction environment
 or service-side extraction subprocess is required.
 
 ## Companion model assignments
@@ -367,8 +371,9 @@ Report bugs and propose ideas through the GitHub issue forms; blank issues are
 disabled. Keep tokens, LAN addresses, private prompts and model paths out of
 reports.
 
-`.github/workflows/ci.yml` builds and runs CTest in an Arch Linux container for every push to
-`main` and every pull request; Ardoise is cloned by CMake at its pinned tag.
+`.github/workflows/ci.yml` runs for every push to `main` and every pull request, in Fedora
+containers with the packages of the README: a release build, a build with
+AddressSanitizer and UndefinedBehaviorSanitizer, and the frozen Qt SDK with its test.
 
 To release, set `project(Nukleus VERSION …)` in `CMakeLists.txt`, optionally add
 `docs/release-notes/<version>.md`, then push a matching `v<version>` tag.
