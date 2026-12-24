@@ -15,14 +15,14 @@ usage() {
     cat <<'EOF'
 Usage: sudo scripts/uninstall-nukleus.sh [options]
 
-Remove the installed Nukleus program, model manager, web service and systemd
-units. The nukleus and nukleus-web accounts are left in place.
+Remove the installed Nukleus program, nukleusctl, model manager, web service and
+systemd units. The nukleus and nukleus-web accounts are left in place.
 Configuration and downloaded model data are retained unless --purge is confirmed.
 
 Options:
   --root PATH  Remove files staged under PATH instead of the live filesystem
   --user-bin PATH
-               User-local bin directory containing nukleus-manager
+               User-local bin directory containing nukleusctl and nukleus-manager
   --desktop-dir PATH
                Directory holding the manager desktop shortcut
                (default: the user's XDG desktop directory)
@@ -85,7 +85,7 @@ fi
 run rm -f "$(destination "/usr/lib/systemd/system/$WEB_SERVICE_NAME.service")"
 run rm -f "$(destination "/usr/lib/systemd/system/$SERVICE_NAME.service")"
 run rm -rf "$(destination "/usr/local/libexec/$SERVICE_NAME")"
-run rm -f "$(destination "$user_bin_path/nukleus-manager")"
+run rm -f "$(destination "$user_bin_path/nukleus-manager")" "$(destination "$user_bin_path/nukleusctl")"
 user_data_path="$(dirname -- "$user_bin_path")/share"
 run rm -f "$(destination "$user_data_path/applications/nukleus-manager.desktop")"
 for size in 16 32 48 64 128 256 512; do
@@ -96,8 +96,8 @@ if [[ -z "$desktop_dir" && -z "$install_root" && -n "$manager_user" ]]; then
     desktop_dir="$(runuser -u "$manager_user" -- xdg-user-dir DESKTOP 2>/dev/null || true)"
 fi
 shortcut="$(destination "$desktop_dir")/nukleus-manager.desktop"
-# Only remove a shortcut that this installer created.
-if [[ -n "$desktop_dir" && -f "$shortcut" ]] && grep -qx 'StartupWMClass=nukleus-manager' "$shortcut"; then
+# Only remove a shortcut that this installer, or the one of 0.6.0, created.
+if [[ -n "$desktop_dir" && -f "$shortcut" ]] && grep -qxE 'StartupWMClass=(me\.kodara\.NukleusManager|nukleus-manager)' "$shortcut"; then
     run rm -f "$shortcut"
 fi
 if [[ -z "$install_root" ]]; then

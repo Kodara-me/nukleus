@@ -11,13 +11,13 @@
 #                    -- --install-backend --listen 127.0.0.1
 #
 # Every installed component (the backend and the web service) is updated. A first install
-# needs a component flag among the options: --install-backend (nukleusd and the model
-# manager), --install-web-service, or both. Without one, nothing is downloaded.
+# needs a component flag among the options: --install-backend (nukleusd, nukleusctl and the
+# model manager), --install-web-service, or both. Without one, nothing is downloaded.
 #
-# Requires curl, tar, git, CMake 3.24+, a C++20 compiler, Qt 6.5+ with Network, WebSockets,
-# Widgets, SVG and LinguistTools, LibArchive, and sudo. Ardoise is used when installed, otherwise CMake
-# clones it. The release is installed only after its tests pass. Exit codes: 0 installed,
-# 1 failure.
+# Requires curl, tar, git, sudo and the build packages the README lists for each distribution
+# (CMake 3.24+, C and C++20 compilers, Boost 1.86+, nlohmann-json, libcurl, libpng, libjpeg,
+# GTK 4, libadwaita, libsoup 3, json-glib and libsecret). The release is installed only after
+# its tests pass. Exit codes: 0 installed, 1 failure.
 
 set -u
 
@@ -26,7 +26,7 @@ tag=""
 dry_run=0
 
 usage() {
-    sed -n '2,19s/^# \{0,1\}//p' "$0" 2>/dev/null \
+    sed -n '2,20s/^# \{0,1\}//p' "$0" 2>/dev/null \
         || echo "Usage: get-nukleus.sh [--version <tag>] [--dry-run] [-- <installer options>]"
 }
 
@@ -67,7 +67,7 @@ for option in "$@"; do
     esac
 done
 if [ "$installed" -eq 0 ] && [ "$flagged" -eq 0 ]; then
-    fail "nothing is installed on this host and no component was chosen; pass -- --install-backend (nukleusd and the model manager), --install-web-service, or both"
+    fail "nothing is installed on this host and no component was chosen; pass -- --install-backend (nukleusd, nukleusctl and the model manager), --install-web-service, or both"
 fi
 
 # sha256 <file>: prints the file's SHA-256 digest.
@@ -118,14 +118,15 @@ fi
 say "Building Nukleus $version…"
 # shellcheck disable=SC2086 # generator_args is empty or two words.
 cmake -S "$source" -B "$build" -DCMAKE_BUILD_TYPE=Release $generator_args \
-    || fail "CMake could not configure Nukleus; check that Qt 6.5+ and CMake 3.24+ are installed"
+    || fail "CMake could not configure Nukleus; install the build packages listed in the README"
 cmake --build "$build" --parallel || fail "Nukleus did not build"
 say "Testing Nukleus $version…"
-QT_QPA_PLATFORM=offscreen ctest --test-dir "$build" --output-on-failure \
+ctest --test-dir "$build" --output-on-failure \
     || fail "the Nukleus tests failed; nothing was installed"
 
 set -- "$source/scripts/install-nukleus.sh" --binary "$build/src/nukleusd" \
-    --manager-binary "$build/src/nukleus-manager" --web-binary "$build/src/nukleus-web" "$@"
+    --manager-binary "$build/src/nukleus-manager" --cli-binary "$build/src/nukleusctl" \
+    --web-binary "$build/src/nukleus-web" "$@"
 
 if [ "$dry_run" -eq 1 ]; then
     say "  would run: sudo $*"

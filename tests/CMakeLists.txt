@@ -54,6 +54,45 @@ if(NUKLEUS_BUILD_MANAGER)
     add_subdirectory(manager)
 endif()
 
+# The installers, run on directories of their own with fake tools: nothing on the host changes.
+if(UNIX)
+    add_test(NAME nukleus-storage-migration-test
+        COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/NukleusStorageMigrationTest.sh ${PROJECT_SOURCE_DIR})
+    add_test(NAME nukleus-cmake-install-test
+        COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/NukleusCMakeInstallTest.sh ${PROJECT_BINARY_DIR})
+endif()
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_test(NAME nukleus-updater-test
+        COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/NukleusUpdaterTest.sh ${PROJECT_SOURCE_DIR})
+    add_test(NAME nukleus-get-test
+        COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/NukleusGetTest.sh ${PROJECT_SOURCE_DIR}/scripts/get-nukleus.sh)
+    if(NUKLEUS_BUILD_MANAGER)
+        add_test(NAME nukleus-installer-test
+            COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/NukleusInstallerTest.sh
+                    ${PROJECT_SOURCE_DIR} $<TARGET_FILE:nukleusd> $<TARGET_FILE:nukleus-manager> $<TARGET_FILE:nukleus-web>)
+    endif()
+endif()
+# The Windows installer and uninstaller, run with -DryRun against a fake build directory.
+if(WIN32)
+    find_program(NUKLEUS_POWERSHELL NAMES pwsh powershell)
+    if(NUKLEUS_POWERSHELL)
+        add_test(NAME nukleus-windows-installer-test
+            COMMAND ${NUKLEUS_POWERSHELL} -NoProfile -ExecutionPolicy Bypass
+                    -File ${CMAKE_CURRENT_SOURCE_DIR}/NukleusWindowsInstallerTest.ps1 ${PROJECT_SOURCE_DIR})
+    else()
+        message(STATUS "PowerShell not found: nukleus-windows-installer-test is not registered")
+    endif()
+endif()
+
+# The frozen Qt SDK, against a fake service of its own.
+if(NUKLEUS_BUILD_QT_SDK)
+    find_package(Qt6 6.5 REQUIRED COMPONENTS Network Test WebSockets)
+    add_executable(nukleus-sdk-test ServiceSdkTest.cpp)
+    set_target_properties(nukleus-sdk-test PROPERTIES AUTOMOC ON)
+    target_link_libraries(nukleus-sdk-test PRIVATE Nukleus::SDK Qt6::Network Qt6::Test Qt6::WebSockets)
+    add_test(NAME nukleus-sdk-test COMMAND nukleus-sdk-test)
+endif()
+
 # Linux ties the tools to the daemon through the kernel; the job object is Windows' own.
 if(WIN32)
     add_executable(nukleus-job-holder fakes/JobHolder.cpp)

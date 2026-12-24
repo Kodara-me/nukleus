@@ -70,6 +70,7 @@ check() {
 check "installs the latest release after its tests" 0 "/scripts/install-nukleus.sh --binary" "" -- --install-backend --listen 127.0.0.1
 check "forwards installer options" 0 "nukleus-web --install-backend --listen 127.0.0.1 --desktop-shortcut" "" -- --install-backend --listen 127.0.0.1 --desktop-shortcut
 check "passes the built web service to the installer (R20)" 0 "--web-binary " "" -- --install-web-service --web-listen 127.0.0.1
+check "passes the built nukleusctl to the installer" 0 "/build/src/nukleusctl" "" -- --install-backend --listen 127.0.0.1
 check "tests before installing" 0 "ctest --test-dir" "" -- --install-backend --listen 127.0.0.1
 check "installs a chosen version" 0 "sudo " "" --version v0.1.0 -- --install-backend
 check "dry run installs nothing" 0 "cmake --build" "sudo " --dry-run -- --install-backend

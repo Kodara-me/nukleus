@@ -72,4 +72,5 @@ printf 'Installing and restarting Nukleus…\n'
 sudo -n "$project_root/scripts/install-nukleus.sh" "${installer_args[@]}" \
     --binary "$build_dir/src/nukleusd" \
     --manager-binary "$build_dir/src/nukleus-manager" \
+    --cli-binary "$build_dir/src/nukleusctl" \
     --web-binary "$build_dir/src/nukleus-web"

@@ -13,5 +13,7 @@ manager="$stage_root/bin/nukleus-manager"
 web="$stage_root/libexec/nukleus/nukleus-web"
 
 [[ -x "$daemon" ]]
-[[ -x "$manager" ]]
+[[ -x "$stage_root/bin/nukleusctl" ]]
 [[ -x "$web" ]]
+# The graphical manager is optional in a build; what is built is installed.
+if [[ -e "$build_root/src/nukleus-manager" ]]; then [[ -x "$manager" ]]; fi

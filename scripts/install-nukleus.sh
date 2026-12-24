@@ -16,6 +16,7 @@ project_root="$(cd -- "$script_dir/.." && pwd)"
 binary_path="$project_root/build/src/nukleusd"
 manager_binary_path="$project_root/build/src/nukleus-manager"
 web_binary_path="$project_root/build/src/nukleus-web"
+cli_binary_path=""
 install_backend_flag=false
 install_web_flag=false
 web_listen=""
@@ -38,7 +39,8 @@ usage() {
 Usage: sudo scripts/install-nukleus.sh [options]
 
 Install or update the Nukleus components: the backend (the nukleusd systemd
-unit and the local model manager) and the web service (nukleus-web).
+unit, the nukleusctl command and the model manager) and the web service
+(nukleus-web).
 Every component already installed on this host is updated. A component that
 is not installed is added only by its flag, and a host with nothing installed
 needs at least one of --install-backend and --install-web-service.
@@ -46,7 +48,7 @@ Fresh interactive installs offer loopback-only binding and detected LAN IPv4
 addresses. A LAN address also keeps the service available on loopback.
 
 Components:
-  --install-backend   Install or update nukleusd and the model manager
+  --install-backend   Install or update nukleusd, nukleusctl and the model manager
   --install-web-service
                       Install or update the web service (nukleus-web)
 
@@ -54,7 +56,8 @@ Backend options:
   --binary PATH       Built nukleusd executable (default: build/src/nukleusd)
   --manager-binary PATH
                       Built nukleus-manager executable (default: build/src/nukleus-manager)
-  --user-bin PATH     User-local bin directory for nukleus-manager
+  --cli-binary PATH   Built nukleusctl executable (default: next to --binary)
+  --user-bin PATH     User-local bin directory for nukleusctl and nukleus-manager
   --listen ADDRESS    LAN bind address, or 127.0.0.1 for local-only service
   --token TOKEN       Shared LAN passphrase; avoid this option in a shared shell history
   --models-dir DIR    Shared model weight directory for the split storage layout;
@@ -102,6 +105,14 @@ run() {
 }
 
 destination() { printf '%s%s' "$install_root" "$1"; }
+
+# Gives installed files the SELinux labels of their location, which files moved
+# from elsewhere do not have. Without SELinux there is nothing to do.
+restore_labels() {
+    [[ -z "$install_root" && -e /sys/fs/selinux/enforce ]] || return 0
+    command -v restorecon >/dev/null 2>&1 || return 0
+    run restorecon -R "$@"
+}
 
 valid_port() { [[ "$1" =~ ^[0-9]+$ ]] && (( $1 >= 1 && $1 <= 65535 )); }
 valid_ipv4() { [[ "$1" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; }
@@ -223,6 +234,7 @@ while (( $# > 0 )); do
     case "$1" in
     --binary) binary_path="${2:-}"; shift 2 ;;
     --manager-binary) manager_binary_path="${2:-}"; shift 2 ;;
+    --cli-binary) cli_binary_path="${2:-}"; shift 2 ;;
     --install-backend) install_backend_flag=true; shift ;;
     --install-web-service) install_web_flag=true; shift ;;
     --web-binary) web_binary_path="${2:-}"; shift 2 ;;
@@ -261,12 +273,15 @@ install_web="$web_installed"
 if "$install_backend_flag"; then install_backend=true; fi
 if "$install_web_flag"; then install_web=true; fi
 if ! "$install_backend" && ! "$install_web"; then
-    fail "Nothing is installed on this host and no component was chosen. Pass --install-backend (nukleusd and the model manager), --install-web-service (the web interface), or both."
+    fail "Nothing is installed on this host and no component was chosen. Pass --install-backend (nukleusd, nukleusctl and the model manager), --install-web-service (the web interface), or both."
 fi
 
 if "$install_backend"; then
     [[ -x "$binary_path" ]] || fail "Nukleus executable is not executable: $binary_path"
     [[ -x "$manager_binary_path" ]] || fail "Nukleus Manager executable is not executable: $manager_binary_path"
+    # The updater of version 0.6.0 runs this script without naming nukleusctl.
+    [[ -n "$cli_binary_path" ]] || cli_binary_path="$(dirname -- "$binary_path")/nukleusctl"
+    [[ -x "$cli_binary_path" ]] || fail "nukleusctl executable is not executable: $cli_binary_path"
     [[ -f "$project_root/packaging/systemd/nukleus.service.in" ]] || fail "Systemd unit template is missing."
     [[ -f "$project_root/packaging/desktop/nukleus-manager.desktop.in" ]] || fail "Desktop entry template is missing."
     [[ -z "$desktop_dir" || "$desktop_dir" == /* ]] || fail "--desktop-dir must be an absolute path."
@@ -302,6 +317,7 @@ if "$install_backend"; then
 
     manager_bin_dir="$(destination "$user_bin_path")"
     manager_path="$manager_bin_dir/nukleus-manager"
+    cli_path="$manager_bin_dir/nukleusctl"
     manager_uid=""
     manager_gid=""
     if [[ -z "$install_root" ]]; then
@@ -532,7 +548,7 @@ if "$install_backend"; then
         fi
         if [[ -z "$listen_address" ]]; then
             choose_listen_address --listen Nukleus
-        listen_address="$chosen_address"
+            listen_address="$chosen_address"
         fi
         valid_address "$listen_address" || fail "The listen address contains unsupported characters."
         ! is_any_address "$listen_address" || fail "The listen address must identify one interface address, not all interfaces."
@@ -593,9 +609,11 @@ if "$install_backend"; then
     if [[ -z "$install_root" ]]; then
         run install -d -o "$manager_uid" -g "$manager_gid" -m 0755 "$manager_bin_dir"
         run install -o "$manager_uid" -g "$manager_gid" -m 0755 "$manager_binary_path" "$manager_path"
+        run install -o "$manager_uid" -g "$manager_gid" -m 0755 "$cli_binary_path" "$cli_path"
     else
         run install -d -m 0755 "$manager_bin_dir"
         run install -m 0755 "$manager_binary_path" "$manager_path"
+        run install -m 0755 "$cli_binary_path" "$cli_path"
     fi
 
     # The application-menu entry, icons and optional desktop shortcut belong to
@@ -760,6 +778,7 @@ if "$install_backend"; then
         chmod 0644 "$unit_path"
     fi
 
+    restore_labels "$program_dir" "$config_dir" "$unit_path"
     if [[ -z "$install_root" ]] && command -v systemd-analyze >/dev/null 2>&1; then
         run systemd-analyze verify "$unit_path"
     fi
@@ -792,7 +811,8 @@ if "$install_backend"; then
         fi
         printf '.\n'
     fi
-    printf 'Model manager installed at %s. Start the GUI with: %s --gui\n' "$manager_path" "$manager_path"
+    printf 'Command line installed at %s. List the models with: %s list\n' "$cli_path" "$cli_path"
+    printf 'Model manager installed at %s.\n' "$manager_path"
     printf 'Application-menu entry: %s\n' "$applications_dir/nukleus-manager.desktop"
     if [[ -n "$desktop_shortcut_path" ]]; then
         printf 'Desktop shortcut: %s\n' "$desktop_shortcut_path"
@@ -858,6 +878,7 @@ if "$install_web"; then
     fi
 
     run install -m 0644 "$web_template" "$web_unit_path"
+    restore_labels "$web_program_dir" "$web_config_dir" "$web_unit_path"
     if [[ -z "$install_root" ]] && command -v systemd-analyze >/dev/null 2>&1; then
         run systemd-analyze verify "$web_unit_path"
     fi

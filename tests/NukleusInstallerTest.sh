@@ -32,9 +32,13 @@ manager="$stage_root/home/kira-test/.local/bin/nukleus-manager"
 config="$stage_root/etc/nukleus/nukleus.conf"
 token="$stage_root/etc/nukleus/token"
 unit="$stage_root/usr/lib/systemd/system/nukleus.service"
+cli="$stage_root/home/kira-test/.local/bin/nukleusctl"
+cli_binary="$(dirname "$service_binary")/nukleusctl"
 
 [[ -x "$program" ]]
 [[ -x "$manager" ]]
+# R16: the updater of 0.6.0 does not name nukleusctl, which is then the one built beside nukleusd.
+cmp "$cli_binary" "$cli"
 [[ "$(stat -c '%a' "$config")" == "600" ]]
 [[ "$(stat -c '%a' "$token")" == "640" ]]
 [[ "$(stat -c '%a' "$unit")" == "644" ]]
@@ -54,6 +58,7 @@ printf 'legacy model' > "$stage_root/var/lib/nukleus/data/kira-canvas/models/leg
     --root "$stage_root" \
     --binary "$replacement_binary" \
     --manager-binary "$manager_binary" \
+    --cli-binary "$cli_binary" \
     --user-bin /home/kira-test/.local/bin \
     --listen 10.0.0.99 \
     --token "replace me" \
@@ -66,7 +71,7 @@ grep -q '^Updated Nukleus\.$' "$stage_root/update-output"
 [[ "$(<"$stage_root/var/lib/nukleus/data/nukleus/models/legacy.safetensors")" == 'legacy model' ]]
 
 mkdir -p "$stage_root/var/lib/nukleus/data/kira-canvas/models" "$stage_root/var/lib/nukleus/data/nukleus/models"
-if "$project_root/scripts/install-nukleus.sh" --install-backend --root "$stage_root" --binary "$replacement_binary" --manager-binary "$manager_binary" --user-bin /home/kira-test/.local/bin --no-enable; then
+if "$project_root/scripts/install-nukleus.sh" --install-backend --root "$stage_root" --binary "$replacement_binary" --manager-binary "$manager_binary" --cli-binary "$cli_binary" --user-bin /home/kira-test/.local/bin --no-enable; then
     printf 'Expected conflicting model roots to be rejected\n' >&2
     exit 1
 fi
@@ -87,7 +92,7 @@ grep -qx 'NUKLEUS_LISTEN=127.0.0.1' "$loopback_root/etc/nukleus/nukleus.conf"
 mkdir -p "$stage_root/var/lib/nukleus/data"
 "$project_root/scripts/uninstall-nukleus.sh" --root "$stage_root" --user-bin /home/kira-test/.local/bin --purge --yes
 [[ ! -e "$program" ]]
-[[ ! -e "$manager" ]]
+[[ ! -e "$manager" && ! -e "$cli" ]]
 [[ ! -e "$config" ]]
 [[ ! -e "$stage_root/var/lib/nukleus" ]]
 
@@ -115,7 +120,9 @@ storage_config="$storage_root/etc/nukleus/nukleus.conf"
 # The manager gets an application-menu entry, themed icons and a trusted desktop shortcut.
 menu_entry="$storage_root/home/kira-test/.local/share/applications/nukleus-manager.desktop"
 shortcut="$storage_root/home/kira-test/Bureau/nukleus-manager.desktop"
-grep -Fqx 'Exec="/home/kira-test/.local/bin/nukleus-manager" --gui' "$menu_entry"
+grep -Fqx 'Exec="/home/kira-test/.local/bin/nukleus-manager"' "$menu_entry"
+# The desktop finds the window's entry by the application's identifier.
+grep -qx 'StartupWMClass=me.kodara.NukleusManager' "$menu_entry"
 grep -qx 'Icon=/home/kira-test/.local/share/icons/hicolor/256x256/apps/nukleus-manager.png' "$menu_entry"
 if grep -q '@NUKLEUS_MANAGER' "$menu_entry"; then exit 1; fi
 [[ "$(stat -c '%a' "$menu_entry")" == "644" ]]
@@ -172,6 +179,11 @@ printf 'unrelated' > "$storage_root/home/kira-test/Bureau/other.desktop"
 [[ ! -e "$menu_entry" && ! -e "$shortcut" ]]
 [[ ! -e "$storage_root/home/kira-test/.local/share/icons/hicolor/48x48/apps/nukleus-manager.png" ]]
 [[ -f "$storage_root/home/kira-test/Bureau/other.desktop" && -d "$storage_root/srv/lab/models/generation" ]]
+# A desktop shortcut left by version 0.6.0 is removed too.
+printf 'StartupWMClass=nukleus-manager\n' > "$shortcut"
+"$project_root/scripts/uninstall-nukleus.sh" --root "$storage_root" --user-bin /home/kira-test/.local/bin \
+    --desktop-dir /home/kira-test/Bureau > /dev/null
+[[ ! -e "$shortcut" ]]
 
 # A deployment made under the former kira-service name is moved, not merged.
 legacy_root="$(mktemp -d)"
@@ -367,7 +379,7 @@ component_install() {
     shift
     env -u USER -u SUDO_USER -u HOME "$project_root/scripts/install-nukleus.sh" --root "$root" --no-enable "$@" < /dev/null
 }
-backend_args=(--binary "$service_binary" --manager-binary "$manager_binary" --user-bin /home/kira-test/.local/bin --listen 127.0.0.1)
+backend_args=(--binary "$service_binary" --manager-binary "$manager_binary" --cli-binary "$cli_binary" --user-bin /home/kira-test/.local/bin --listen 127.0.0.1)
 web_args=(--web-binary "$web_binary" --web-listen 127.0.0.1)
 web_unit_rel=usr/lib/systemd/system/nukleus-web.service
 web_program_rel=usr/local/libexec/nukleus/nukleus-web

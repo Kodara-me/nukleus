@@ -50,6 +50,8 @@ target_compile_options(nukleus-manager-core PRIVATE -Wall -Wextra -Wshadow -Wcon
 target_compile_definitions(nukleus-manager-core PRIVATE G_LOG_DOMAIN="nukleus-manager")
 
 add_executable(nukleus-manager nukleus-manager-main.c ${CMAKE_CURRENT_BINARY_DIR}/manager-resources.c)
+# Every executable is in build/src, where the installers, the updater of version 0.6.0 included, look for them.
+set_target_properties(nukleus-manager PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${PROJECT_BINARY_DIR}/src)
 target_link_libraries(nukleus-manager PRIVATE nukleus-manager-core)
 target_compile_options(nukleus-manager PRIVATE -Wall -Wextra -Wno-unused-parameter)
 install(TARGETS nukleus-manager RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})

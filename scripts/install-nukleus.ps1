@@ -4,25 +4,25 @@ Installs or updates Nukleus as Windows services.
 
 .DESCRIPTION
 Run from an elevated PowerShell. Installs the backend (the nukleus service, nukleusd.exe, and the
-model manager) and the web service (the nukleus-web service) from a build directory into
-%ProgramFiles%\Nukleus, with the service data under %ProgramData%\Nukleus.
+nukleusctl.exe command) and the web service (the nukleus-web service) from a build directory into
+%ProgramFiles%\Nukleus, with the service data under %ProgramData%\Nukleus. The graphical manager
+runs on Linux only, and manages a Windows host over the LAN; an update removes the one of 0.6.0.
 
 Every component already installed is updated. A component that is not installed is added only by
 its flag, and a machine with nothing installed needs at least one of -InstallBackend and
 -InstallWebService.
 
 .PARAMETER InstallBackend
-Install or update nukleusd and the model manager.
+Install or update nukleusd and nukleusctl.
 .PARAMETER InstallWebService
 Install or update the web service (nukleus-web).
-Every path option (-BuildDir, -QtDir, -ModelsDir, -ConfigDir, -SdCli, -LlamaServer,
+Every path option (-BuildDir, -ModelsDir, -ConfigDir, -SdCli, -LlamaServer,
 -LlamaCompletion, -Ffmpeg, -LoraTrainer and -StateFile) may be relative: it is resolved against the current
 PowerShell location, not the process working directory.
 
 .PARAMETER BuildDir
-Build directory holding the executables in <BuildDir>\src (default: build next to this script).
-.PARAMETER QtDir
-Qt installation directory holding bin\windeployqt.exe (default: read from <BuildDir>\CMakeCache.txt).
+Build directory holding the executables and their DLLs in <BuildDir>\src (default: build next to
+the scripts directory).
 .PARAMETER Listen
 LAN IPv4 address of the backend, added to the always-present 127.0.0.1 on port 9384. Needs a token.
 .PARAMETER Token
@@ -63,7 +63,6 @@ param(
     [switch]$InstallBackend,
     [switch]$InstallWebService,
     [string]$BuildDir,
-    [string]$QtDir,
     [string]$Listen,
     [string]$Token,
     [string]$ModelsDir,
@@ -197,7 +196,6 @@ function Resolve-OptionPath([string]$Path) {
 
 # Every path option is resolved once, here, before validation.
 $BuildDir = Resolve-OptionPath $BuildDir
-$QtDir = Resolve-OptionPath $QtDir
 $ModelsDir = Resolve-OptionPath $ModelsDir
 $ConfigDir = Resolve-OptionPath $ConfigDir
 $SdCli = Resolve-OptionPath $SdCli
@@ -269,7 +267,7 @@ $buildBinDir = Join-Path $BuildDir 'src'
 $executables = @{}
 if ($doBackend) {
     $executables['nukleusd.exe'] = $true
-    $executables['nukleus-manager.exe'] = $true
+    $executables['nukleusctl.exe'] = $true
 }
 if ($doWeb) { $executables['nukleus-web.exe'] = $true }
 foreach ($name in $executables.Keys) {
@@ -278,17 +276,18 @@ foreach ($name in $executables.Keys) {
     }
 }
 
-$windeployqt = $null
-if (-not $QtDir) {
-    $cache = Join-Path $BuildDir 'CMakeCache.txt'
-    if (Test-Path -LiteralPath $cache) {
-        $line = Select-String -LiteralPath $cache -Pattern '^Qt6_DIR:[A-Z]+=(.+)$' | Select-Object -First 1
-        if ($line) { $QtDir = (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $line.Matches[0].Groups[1].Value))) }
-    }
-}
-if ($QtDir) { $windeployqt = Join-Path $QtDir 'bin\windeployqt.exe' }
-if (-not $DryRun -and (-not $windeployqt -or -not (Test-Path -LiteralPath $windeployqt))) {
-    Stop-Install 'windeployqt.exe was not found: pass -QtDir with the Qt installation directory (for example C:\Qt\6.8.3\msvc2022_64).'
+# What version 0.6.0 installed and this one does not use: the Qt manager with its shortcut, and the Qt
+# runtime that windeployqt put beside the programs.
+if ($state) {
+    $leftovers = @()
+    if ($state.PSObject.Properties['leftovers']) { $leftovers = @($state.leftovers) }
+} else {
+    $leftovers = @(@('nukleus-manager.exe', 'Qt6*.dll', 'archive.dll', 'D3Dcompiler_47.dll', 'opengl32sw.dll', 'dxcompiler.dll',
+            'dxil.dll', 'vc_redist.x64.exe', 'generic', 'iconengines', 'imageformats', 'networkinformation', 'platforms',
+            'styles', 'tls') |
+        ForEach-Object { Get-Item -Path (Join-Path $installDir $_) -ErrorAction SilentlyContinue } |
+        ForEach-Object { $_.FullName })
+    if (Test-Path -LiteralPath $shortcutPath) { $leftovers += $shortcutPath }
 }
 
 # Backend settings: what an option gives wins, then what the installed service holds.
@@ -458,6 +457,9 @@ foreach ($pair in @(@($WebServiceName, $existingWeb), @($ServiceName, $existingB
 Invoke-Step "New-Item -ItemType Directory $installDir" {
     New-Item -ItemType Directory -Force -Path $installDir | Out-Null
 }
+foreach ($leftover in $leftovers) {
+    Invoke-Step "Remove-Item $leftover" { Remove-Item -LiteralPath $leftover -Recurse -Force }
+}
 foreach ($name in ($executables.Keys | Sort-Object)) {
     $source = Join-Path $buildBinDir $name
     Invoke-Step "Copy-Item $source -> $installDir" { Copy-Item -LiteralPath $source -Destination $installDir -Force }
@@ -465,14 +467,6 @@ foreach ($name in ($executables.Keys | Sort-Object)) {
 Invoke-Step "Copy-Item $(Join-Path $buildBinDir '*.dll') -> $installDir" {
     $libraries = @(Get-ChildItem -Path (Join-Path $buildBinDir '*.dll') -ErrorAction SilentlyContinue)
     if ($libraries.Count -gt 0) { Copy-Item -LiteralPath $libraries.FullName -Destination $installDir -Force }
-}
-foreach ($name in ($executables.Keys | Sort-Object)) {
-    $target = Join-Path $installDir $name
-    $deployTool = if ($windeployqt) { $windeployqt } else { 'windeployqt.exe' }
-    Invoke-Step "$deployTool $target" {
-        & $windeployqt --no-translations $target | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw "windeployqt failed for $target with exit code $LASTEXITCODE." }
-    }
 }
 
 # 3. Data directories.
@@ -638,21 +632,7 @@ function Set-FirewallRule([string]$Display, [int]$Port, [string]$Exe, [bool]$Wan
 if ($doBackend) { Set-FirewallRule $ServiceDisplayName $BackendPort 'nukleusd.exe' $backendIsLan }
 if ($doWeb) { Set-FirewallRule $WebDisplayName $WebPort 'nukleus-web.exe' $webIsLan }
 
-# 7. Start menu shortcut for the manager.
-if ($doBackend) {
-    $manager = Join-Path $installDir 'nukleus-manager.exe'
-    Invoke-Step "Create the shortcut $shortcutPath -> $manager --gui" {
-        $shell = New-Object -ComObject WScript.Shell
-        $shortcut = $shell.CreateShortcut($shortcutPath)
-        $shortcut.TargetPath = $manager
-        $shortcut.Arguments = '--gui'
-        $shortcut.WorkingDirectory = $installDir
-        $shortcut.Description = 'Nukleus model manager'
-        $shortcut.Save()
-    }
-}
-
-# 8. Start the services.
+# 7. Start the services.
 if ($NoStart) {
     Write-Host 'The services were not started (-NoStart).'
 } else {
@@ -666,6 +646,7 @@ Write-Host "Data and logs are under $dataDir. Check the services with: Get-Servi
 if ($doBackend) {
     $addresses = if ($backendIsLan) { "127.0.0.1:$BackendPort and ${backendListen}:$BackendPort" } else { "127.0.0.1:$BackendPort" }
     Write-Host "The backend listens on $addresses."
+    Write-Host "Manage the models with: & `"$(Join-Path $installDir 'nukleusctl.exe')`" list"
 }
 if ($doWeb) {
     $addresses = if ($webIsLan) { "127.0.0.1:$WebPort and ${webListenAddress}:$WebPort" } else { "127.0.0.1:$WebPort" }

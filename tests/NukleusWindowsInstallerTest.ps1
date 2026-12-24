@@ -30,10 +30,9 @@ $tools = @('-SdCli', (Join-Path $system32 'cmd.exe'), '-LlamaServer', (Join-Path
 # The fake build directory: empty files are enough for a dry run.
 $buildDir = Join-Path $work 'build'
 New-Item -ItemType Directory -Path (Join-Path $buildDir 'src') | Out-Null
-foreach ($name in @('nukleusd.exe', 'nukleus-manager.exe', 'nukleus-web.exe', 'Qt6Core.dll', 'archive.dll')) {
+foreach ($name in @('nukleusd.exe', 'nukleusctl.exe', 'nukleus-web.exe', 'libcurl.dll')) {
     New-Item -ItemType File -Path (Join-Path $buildDir "src\$name") | Out-Null
 }
-$qtDir = Join-Path $work 'Qt'
 $decoy = Join-Path $work 'decoy'
 New-Item -ItemType Directory -Path $decoy | Out-Null
 
@@ -110,7 +109,7 @@ try {
     $before = Get-Snapshot
 
     # ---- First install of the backend, loopback only (R13, R14, R15, R17, R20, R22) ----------
-    $run = Invoke-Script $install (@('-InstallBackend', '-BuildDir', $buildDir, '-QtDir', $qtDir) + $tools) $null
+    $run = Invoke-Script $install (@('-InstallBackend', '-BuildDir', $buildDir) + $tools) $null
     $out = $run.Out
     Assert-That ($run.Code -eq 0) "backend install plan exits 0 (got $($run.Code)): $($run.Err)"
     Assert-Match $out '(?m)^Installing Nukleus\.' 'a first install says so'
@@ -130,8 +129,8 @@ try {
     Assert-Match $out ('(?m)^\+ New-Item -ItemType Directory ' + [regex]::Escape("$dataDir\config\catalog")) 'catalog directory'
     Assert-Match $out ('(?m)^\+ Copy-Item .*nukleusd\.exe -> ' + [regex]::Escape($installDir)) 'the daemon is copied'
     Assert-Match $out ('(?m)^\+ Copy-Item .*\*\.dll -> ' + [regex]::Escape($installDir)) 'the DLLs next to it are copied'
-    Assert-Match $out ('(?m)^\+ .*windeployqt\.exe ' + [regex]::Escape("$installDir\nukleusd.exe")) 'windeployqt runs on the installed daemon'
-    Assert-Match $out ('(?m)^\+ Create the shortcut ' + [regex]::Escape($shortcut) + ' -> .*nukleus-manager\.exe --gui') 'the Start menu shortcut starts the manager with --gui'
+    Assert-Match $out ('(?m)^\+ Copy-Item .*nukleusctl\.exe -> ' + [regex]::Escape($installDir)) 'the command line is copied'
+    Assert-NoMatch $out 'windeployqt|nukleus-manager|shortcut|Remove-Item' 'neither Qt nor a graphical manager is installed, and nothing is removed'
     Assert-NoMatch $out 'NetFirewallRule' 'loopback only has no firewall rule'
     Assert-Match $out '(?m)^\+ Start-Service nukleus$' 'the service is started'
     $configAcl = ($out -split "`n" | Where-Object { $_ -match '^\+ icacls .*\\config /inheritance' }) -join "`n"
@@ -147,13 +146,13 @@ try {
     Assert-That ((Get-Snapshot) -eq $before) 'a dry run changes no file, directory, shortcut or service'
 
     # ---- Web service on its own: remote backend and its token (R16) ------------------------------
-    $run = Invoke-Script $install @('-InstallWebService', '-BuildDir', $buildDir, '-QtDir', $qtDir, '-WebBackendHost', '192.168.1.10', '-WebBackendToken', 'web-secret-value') $null
+    $run = Invoke-Script $install @('-InstallWebService', '-BuildDir', $buildDir, '-WebBackendHost', '192.168.1.10', '-WebBackendToken', 'web-secret-value') $null
     $out = $run.Out
     Assert-That ($run.Code -eq 0) "web-only install plan exits 0 (got $($run.Code)): $($run.Err)"
     Assert-Match $out '(?m)^\+ sc\.exe create nukleus-web binPath= "' 'nukleus-web is registered'
     Assert-Match $out 'obj= "NT SERVICE\\nukleus-web" DisplayName= "Nukleus web interface"' 'virtual account and display name of nukleus-web'
     Assert-NoMatch $out 'sc\.exe create nukleus ' 'the web component alone does not register the daemon'
-    Assert-NoMatch $out 'nukleus-manager' 'the web component alone installs no manager'
+    Assert-NoMatch $out 'nukleusctl' 'the web component alone installs no command line'
     Assert-Match $out '(?m)^    NUKLEUS_WEB_BACKEND_HOST=192\.168\.1\.10$' 'backend host of the web service'
     Assert-Match $out ('(?m)^    NUKLEUS_WEB_BACKEND_TOKEN_FILE=' + [regex]::Escape("$dataDir\web\backend-token") + '$') 'backend token file of the web service'
     Assert-Match $out ('(?m)^    NUKLEUS_LOG_FILE=' + [regex]::Escape("$dataDir\logs\nukleus-web.log")) 'the web log file'
@@ -163,7 +162,7 @@ try {
     Assert-NoMatch $out 'web-secret-value' 'the token is never printed'
 
     # ---- Both components, with a LAN address (R16, R18) ----------------------------------------
-    $both = @('-InstallBackend', '-InstallWebService', '-BuildDir', $buildDir, '-QtDir', $qtDir, '-Listen', '10.0.0.93',
+    $both = @('-InstallBackend', '-InstallWebService', '-BuildDir', $buildDir, '-Listen', '10.0.0.93',
         '-Token', 'lan-secret-value', '-WebListen', '192.168.1.20') + $tools
     $run = Invoke-Script $install $both $null
     $out = $run.Out
@@ -179,7 +178,7 @@ try {
 
     # ---- An earlier rule is removed when the listener is loopback only (R18) --------------------
     $stale = New-InstalledState @{ imagePath = "`"$installDir\nukleusd.exe`" --listen 127.0.0.1 --port 9384"; environment = @() } $null $false $false @('Nukleus')
-    $run = Invoke-Script $install @('-BuildDir', $buildDir, '-QtDir', $qtDir) $stale
+    $run = Invoke-Script $install @('-BuildDir', $buildDir) $stale
     Assert-Match $run.Out '(?m)^\+ Remove-NetFirewallRule -DisplayName "Nukleus"$' 'a rule left by an earlier run is removed'
     Assert-NoMatch $run.Out 'New-NetFirewallRule' 'no rule for a loopback-only listener'
 
@@ -190,7 +189,7 @@ try {
     }
     $webState = @{ imagePath = "`"$installDir\nukleus-web.exe`""; environment = @('NUKLEUS_WEB_LISTEN=192.168.1.20') }
     $installed = New-InstalledState $backendState $webState $true $false @('Nukleus', 'Nukleus web interface')
-    $run = Invoke-Script $install @('-BuildDir', $buildDir, '-QtDir', $qtDir) $installed
+    $run = Invoke-Script $install @('-BuildDir', $buildDir) $installed
     $out = $run.Out
     Assert-That ($run.Code -eq 0) "update plan exits 0 (got $($run.Code)): $($run.Err)"
     Assert-Match $out '(?m)^Updating Nukleus\.' 'an update says so'
@@ -211,12 +210,22 @@ try {
     Assert-NoMatch $out 'catalog\.json|Remove-Item' 'the update touches neither models nor the catalogue'
     Assert-Match $out '(?m)^\+ icacls D:\\lab\\models /grant ' 'the permissions of a directory given by option are extended, not replaced'
 
+    # ---- Update from 0.6.0: its Qt manager and Qt runtime go, once the services are stopped --------
+    $former = New-InstalledState $backendState $webState $true $false @()
+    $former['leftovers'] = @("$installDir\nukleus-manager.exe", "$installDir\Qt6Core.dll", "$installDir\platforms", $shortcut)
+    $run = Invoke-Script $install @('-BuildDir', $buildDir) $former
+    Assert-That ($run.Code -eq 0) "the update from 0.6.0 exits 0 (got $($run.Code)): $($run.Err)"
+    foreach ($leftover in $former['leftovers']) {
+        Assert-Match $run.Out ('(?s)\+ Stop-Service nukleus\n.*\+ Remove-Item ' + [regex]::Escape($leftover) + '\n.*\+ Copy-Item') "$leftover is removed"
+    }
+    Assert-That (@($run.Out -split "`n" | Where-Object { $_ -match '^\+ Remove-Item' }).Count -eq 4) 'nothing else is removed'
+
     # ---- -NoStart ------------------------------------------------------------------------------
-    $run = Invoke-Script $install (@('-InstallBackend', '-BuildDir', $buildDir, '-QtDir', $qtDir, '-NoStart') + $tools) $null
+    $run = Invoke-Script $install (@('-InstallBackend', '-BuildDir', $buildDir, '-NoStart') + $tools) $null
     Assert-NoMatch $run.Out 'Start-Service' '-NoStart starts nothing'
 
     # ---- Options for the storage directories ---------------------------------------------------
-    $run = Invoke-Script $install (@('-InstallBackend', '-BuildDir', $buildDir, '-QtDir', $qtDir, '-ModelsDir', 'D:\lab\models', '-ConfigDir', 'D:\lab\config') + $tools) $null
+    $run = Invoke-Script $install (@('-InstallBackend', '-BuildDir', $buildDir, '-ModelsDir', 'D:\lab\models', '-ConfigDir', 'D:\lab\config') + $tools) $null
     Assert-Match $run.Out ([regex]::Escape('--models-dir "D:\lab\models" --config-dir "D:\lab\config"')) '-ModelsDir and -ConfigDir reach the command line'
     Assert-Match $run.Out ([regex]::Escape('+ New-Item -ItemType Directory D:\lab\config\catalog')) 'the catalogue directory is created under -ConfigDir'
     Assert-Match $run.Out ([regex]::Escape("--token-file `"$dataDir\config\token`"")) 'the token stays in the ProgramData config directory'
@@ -243,7 +252,7 @@ try {
     Assert-Refusal (Invoke-Script $install @('-InstallBackend', '-BuildDir', (Join-Path $work 'missing')) $null) 'was not found' 'a build directory without executables'
 
     # ---- A tool that cannot be found is a warning (R17) -----------------------------------------
-    $run = Invoke-Script $install @('-InstallBackend', '-BuildDir', $buildDir, '-QtDir', $qtDir) $null
+    $run = Invoke-Script $install @('-InstallBackend', '-BuildDir', $buildDir) $null
     Assert-That ($run.Code -eq 0) "missing tools do not stop the installer (got $($run.Code)): $($run.Err)"
     foreach ($tool in @('sd-cli', 'llama-server', 'llama-completion', 'ffmpeg')) {
         Assert-Match $run.Out "(?m)^Warning: $tool was not found on PATH" "warning for $tool"
@@ -256,32 +265,28 @@ try {
     $relTools = @('-SdCli', 'cmd.exe', '-LlamaServer', 'whoami.exe', '-LlamaCompletion', 'hostname.exe', '-Ffmpeg', 'more.com')
 
     # R1, R2: a relative -BuildDir is found under the PowerShell location.
-    $run = Invoke-Script $install @('-InstallBackend', '-BuildDir', 'build', '-QtDir', $qtDir) $null -Location $work
+    $run = Invoke-Script $install @('-InstallBackend', '-BuildDir', 'build') $null -Location $work
     Assert-That ($run.Code -eq 0) "R1 R2: a relative -BuildDir is found under the PowerShell location (got $($run.Code)): $($run.Err)"
     Assert-Match $run.Out ('(?m)^\+ Copy-Item .*' + [regex]::Escape("$buildDir\src") + '.*nukleusd\.exe') 'R1 R2: the plan copies from the resolved build directory'
 
     # R2: a missing relative -BuildDir is named by its resolved absolute directory.
-    $run = Invoke-Script $install @('-InstallBackend', '-BuildDir', 'missing-build', '-QtDir', $qtDir) $null -Location $work
+    $run = Invoke-Script $install @('-InstallBackend', '-BuildDir', 'missing-build') $null -Location $work
     Assert-Refusal $run ([regex]::Escape((Join-Path $work 'missing-build\src'))) 'R2: a missing relative -BuildDir'
 
-    # R3: a relative -QtDir gives an absolute windeployqt.exe path.
-    $run = Invoke-Script $install @('-InstallBackend', '-BuildDir', 'build', '-QtDir', 'Qt') $null -Location $work
-    Assert-Match $run.Out ('(?m)^\+ ' + [regex]::Escape((Join-Path $work 'Qt\bin\windeployqt.exe'))) 'R3: windeployqt.exe is named by its absolute path under the resolved -QtDir'
-
     # R4: relative tool paths are stored as absolute paths (the location is outside any profile).
-    $run = Invoke-Script $install (@('-InstallBackend', '-BuildDir', $buildDir, '-QtDir', $qtDir) + $relTools) $null -Location $system32
+    $run = Invoke-Script $install (@('-InstallBackend', '-BuildDir', $buildDir) + $relTools) $null -Location $system32
     Assert-That ($run.Code -eq 0) "R4: relative tool paths are accepted outside a user profile (got $($run.Code)): $($run.Err)"
     Assert-Match $run.Out ('(?m)^    NUKLEUS_LLAMA_SERVER=' + [regex]::Escape((Join-Path $system32 'whoami.exe')) + '$') 'R4: a relative tool path is stored as its absolute path'
     Assert-Match $run.Out ('(?m)^    NUKLEUS_SD_CLI=' + [regex]::Escape((Join-Path $system32 'cmd.exe')) + '$') 'R4: every relative tool path is resolved'
 
     # R4: a relative tool path that resolves under a user profile is refused, naming the option.
-    $run = Invoke-Script $install @('-InstallBackend', '-BuildDir', $buildDir, '-QtDir', $qtDir, '-LlamaServer', 'whoami.exe') $null -Location $work
+    $run = Invoke-Script $install @('-InstallBackend', '-BuildDir', $buildDir, '-LlamaServer', 'whoami.exe') $null -Location $work
     Assert-Refusal $run 'llama-server' 'R4: a relative tool path under a user profile'
     Assert-Match $run.Err '-LlamaServer' 'R4: the refusal names the option'
     Assert-Match $run.Err ([regex]::Escape((Join-Path $work 'whoami.exe'))) 'R4: the refusal names the resolved path'
 
     # R5: relative -ModelsDir and -ConfigDir resolve to absolute paths.
-    $run = Invoke-Script $install @('-InstallBackend', '-BuildDir', 'build', '-QtDir', $qtDir, '-ModelsDir', 'data\models', '-ConfigDir', 'data\config') $null -Location $work
+    $run = Invoke-Script $install @('-InstallBackend', '-BuildDir', 'build', '-ModelsDir', 'data\models', '-ConfigDir', 'data\config') $null -Location $work
     Assert-That ($run.Code -eq 0) "R5: relative storage directories are accepted (got $($run.Code)): $($run.Err)"
     $resolvedModels = Join-Path $work 'data\models'
     $resolvedConfig = Join-Path $work 'data\config'
@@ -293,7 +298,7 @@ try {
     # R6: a path that does not resolve to a drive letter is refused, naming the option.
     foreach ($option in @('-ModelsDir', '-ConfigDir')) {
         $storage = if ($option -eq '-ModelsDir') { @('-ModelsDir', '\\server\share\models', '-ConfigDir', 'D:\lab\config') } else { @('-ModelsDir', 'D:\lab\models', '-ConfigDir', '\\server\share\config') }
-        $run = Invoke-Script $install (@('-InstallBackend', '-BuildDir', 'build', '-QtDir', $qtDir) + $storage) $null -Location $work
+        $run = Invoke-Script $install (@('-InstallBackend', '-BuildDir', 'build') + $storage) $null -Location $work
         Assert-Refusal $run ([regex]::Escape($option)) "R6: a UNC $option"
     }
 
@@ -306,7 +311,7 @@ try {
     & (Join-Path $system32 'icacls.exe') $restrictedTool /inheritance:r /grant:r '*S-1-5-32-544:F' "${env:USERDOMAIN}\${env:USERNAME}:F" | Out-Null
     $restrictedTools = @('-SdCli', (Join-Path $system32 'cmd.exe'), '-LlamaServer', $restrictedTool,
         '-LlamaCompletion', (Join-Path $system32 'hostname.exe'), '-Ffmpeg', (Join-Path $system32 'more.com'))
-    $run = Invoke-Script $install (@('-InstallBackend', '-BuildDir', $buildDir, '-QtDir', $qtDir) + $restrictedTools) $null
+    $run = Invoke-Script $install (@('-InstallBackend', '-BuildDir', $buildDir) + $restrictedTools) $null
     Assert-That ($run.Code -eq 0) "Tool access: a restricted tool is accepted (got $($run.Code)): $($run.Err)"
     Assert-Match $run.Out ('(?m)^\+ icacls ' + [regex]::Escape($restrictedDir) + ' /grant NT SERVICE\\nukleus:\(OI\)\(CI\)RX /T$') 'Tool access: the folder of a restricted tool is opened to the daemon account'
     Assert-NoMatch $run.Out '(?m)^\+ icacls .*System32.* /grant' 'Tool access: a tool every user can run is left alone'
@@ -323,7 +328,7 @@ try {
     }
     $trainerRoot = Join-Path $env:ProgramData ('nukleus-installer-test-trainer-' + [guid]::NewGuid().ToString('N'))
     $allUsersHome = 'C:\Program Files\Python312'
-    $backendArgs = @('-InstallBackend', '-BuildDir', $buildDir, '-QtDir', $qtDir) + $tools
+    $backendArgs = @('-InstallBackend', '-BuildDir', $buildDir) + $tools
 
     $trainer = Join-Path $trainerRoot 'sd-scripts'
     New-TrainerFixture $trainer $allUsersHome
@@ -339,22 +344,22 @@ try {
 
     # R15: kept on a later run without the option; the option replaces it.
     $storedState = New-InstalledState @{ imagePath = "`"$installDir\nukleusd.exe`" --listen 127.0.0.1 --port 9384"; environment = @("NUKLEUS_LORA_TRAINER=$trainer") } $null $true $false @('Nukleus')
-    $run = Invoke-Script $install @('-BuildDir', $buildDir, '-QtDir', $qtDir) $storedState
+    $run = Invoke-Script $install @('-BuildDir', $buildDir) $storedState
     Assert-That ($run.Code -eq 0) "R15: an update with a stored trainer exits 0 (got $($run.Code)): $($run.Err)"
     Assert-Match $run.Out ('(?m)^    NUKLEUS_LORA_TRAINER=' + [regex]::Escape($trainer) + '$') 'R15: the stored trainer is kept without the option'
     $otherTrainer = Join-Path $trainerRoot 'other-scripts'
     New-TrainerFixture $otherTrainer $allUsersHome
-    $run = Invoke-Script $install @('-BuildDir', $buildDir, '-QtDir', $qtDir, '-LoraTrainer', $otherTrainer) $storedState
+    $run = Invoke-Script $install @('-BuildDir', $buildDir, '-LoraTrainer', $otherTrainer) $storedState
     Assert-Match $run.Out ('(?m)^    NUKLEUS_LORA_TRAINER=' + [regex]::Escape($otherTrainer) + '$') 'R15: the option replaces the stored trainer'
     $staleState = New-InstalledState @{ imagePath = "`"$installDir\nukleusd.exe`" --listen 127.0.0.1 --port 9384"; environment = @('NUKLEUS_LORA_TRAINER=D:\gone\sd-scripts') } $null $true $false @('Nukleus')
-    $run = Invoke-Script $install @('-BuildDir', $buildDir, '-QtDir', $qtDir) $staleState
+    $run = Invoke-Script $install @('-BuildDir', $buildDir) $staleState
     Assert-That ($run.Code -eq 0) 'R15: a stored trainer that no longer exists does not stop an update'
     Assert-Match $run.Out '(?m)^    NUKLEUS_LORA_TRAINER=D:\\gone\\sd-scripts$' 'R15: it is still kept'
     Assert-NoMatch $run.Out '(?m)^\+ icacls D:\\gone' 'R15: nothing is granted on a directory that does not exist'
 
     # R15, D13: a stored trainer under C:\Users is refused like a new one, and nothing is granted on it.
     $profileState = New-InstalledState @{ imagePath = "`"$installDir\nukleusd.exe`" --listen 127.0.0.1 --port 9384"; environment = @('NUKLEUS_LORA_TRAINER=C:\Users\alice\sd-scripts') } $null $true $false @('Nukleus')
-    $run = Invoke-Script $install @('-BuildDir', $buildDir, '-QtDir', $qtDir) $profileState
+    $run = Invoke-Script $install @('-BuildDir', $buildDir) $profileState
     Assert-Refusal $run 'NUKLEUS_LORA_TRAINER' 'R15: a stored trainer under C:\Users'
     Assert-Match $run.Err ([regex]::Escape('C:\Users\alice\sd-scripts')) 'R15: the refusal names the stored path'
 
@@ -397,13 +402,13 @@ try {
     Assert-NoMatch $run.Out '(?m)^\+ icacls .*(:\(OI\)\(CI\)RX|:RX).*nukleus-web' 'R15: the web account is not given the trainer'
 
     # R1: a relative -StateFile is read from the PowerShell location by both scripts.
-    $run = Invoke-Script $install @('-BuildDir', 'build', '-QtDir', $qtDir) $installed -Location $work -RelativeState
+    $run = Invoke-Script $install @('-BuildDir', 'build') $installed -Location $work -RelativeState
     Assert-Match $run.Out '(?m)^Updating Nukleus\.' 'R1: the installer reads a relative -StateFile from the PowerShell location'
     $run = Invoke-Script $uninstall @() $installed -Location $work -RelativeState
     Assert-Match $run.Out '(?m)^\+ sc\.exe delete nukleus$' 'R1: the uninstaller reads a relative -StateFile from the PowerShell location'
 
     # R7: absolute paths give the same plan from any location.
-    $absolute = @('-InstallBackend', '-BuildDir', $buildDir, '-QtDir', $qtDir) + $tools
+    $absolute = @('-InstallBackend', '-BuildDir', $buildDir) + $tools
     $here = Invoke-Script $install $absolute $null -Location $work
     $there = Invoke-Script $install $absolute $null -Location $system32
     Assert-That ($here.Code -eq 0 -and $here.Out -eq $there.Out) 'R7: absolute paths give the same plan whatever the location'
@@ -413,7 +418,7 @@ try {
     New-Item -ItemType Directory -Path (Join-Path $project 'scripts') | Out-Null
     Copy-Item -LiteralPath $buildDir -Destination $project -Recurse -Force
     Copy-Item -LiteralPath $install -Destination (Join-Path $project 'scripts')
-    $run = Invoke-Script (Join-Path $project 'scripts\install-nukleus.ps1') @('-InstallBackend', '-QtDir', $qtDir) $null -Location $system32
+    $run = Invoke-Script (Join-Path $project 'scripts\install-nukleus.ps1') @('-InstallBackend') $null -Location $system32
     Assert-That ($run.Code -eq 0) "R7: the default -BuildDir is found next to the scripts directory (got $($run.Code)): $($run.Err)"
     Assert-Match $run.Out ('(?m)^\+ Copy-Item .*' + [regex]::Escape("$project\build\src") + '.*nukleusd\.exe') 'R7: the plan copies from the default build directory'
 
