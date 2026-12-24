@@ -57,8 +57,27 @@ struct _ManagerWindow
 
 G_DEFINE_FINAL_TYPE (ManagerWindow, manager_window, ADW_TYPE_APPLICATION_WINDOW)
 
-static const char *const categories[][2] = { { "llm-chat", "LLM" }, { "image-generation", "Image generation" }, { "animation", "Animation" },
-                                             { "upscaler", "Upscaler" }, { "companion", "Companion" } };
+/* The sections of the sidebar, in order. Companions have one for each kind. */
+typedef struct
+{
+  const char *category;
+  const char *kind;
+  const char *title;
+  const char *icon;
+} Section;
+
+static const Section sections[] = {
+  { "llm-chat", NULL, "LLM", "text-x-generic-symbolic" },
+  { "image-generation", NULL, "Image Generation", "image-x-generic-symbolic" },
+  { "animation", NULL, "Animation", "video-x-generic-symbolic" },
+  { "upscaler", NULL, "Upscaler", "view-fullscreen-symbolic" },
+  { "companion", "vae", "VAE", "application-x-addon-symbolic" },
+  { "companion", "t5xxl", "Text Encoders", "application-x-addon-symbolic" },
+  { "companion", "mmproj", "Vision Projectors", "application-x-addon-symbolic" },
+  { "companion", "controlnet", "ControlNet", "application-x-addon-symbolic" },
+  { "companion", "lora", "LoRA", "application-x-addon-symbolic" },
+  { "companion", NULL, "Other Companions", "application-x-addon-symbolic" },
+};
 
 static void run_step (ManagerWindow *self, Step step, const char *id);
 
@@ -118,7 +137,7 @@ static void
 update_status_pages (ManagerWindow *self)
 {
   gboolean loaded = manager_client_has_models (self->client);
-  gboolean empty = gtk_list_box_get_row_at_index (GTK_LIST_BOX (self->list), 0) == NULL;
+  gboolean empty = adw_sidebar_get_item (ADW_SIDEBAR (self->list), 0) == NULL;
   gboolean connecting = manager_client_get_state (self->client) == MANAGER_STATE_CONNECTING || manager_client_is_connected (self->client);
   adw_status_page_set_title (ADW_STATUS_PAGE (self->sidebar_status), loaded ? "No Models" : connecting ? "Connecting…" : "Not Connected");
   gtk_stack_set_visible_child_name (GTK_STACK (self->sidebar_stack), empty ? "status" : "list");
@@ -232,109 +251,101 @@ show_model (ManagerWindow *self, const char *id)
 }
 
 static const char *
-row_id (GtkListBoxRow *row)
+item_id (AdwSidebarItem *item)
 {
-  return row != NULL ? g_object_get_data (G_OBJECT (row), "id") : NULL;
+  return item != NULL ? g_object_get_data (G_OBJECT (item), "id") : NULL;
 }
 
 /* Marks the current model in the list, without showing it again. */
 static void
 mark_selected (ManagerWindow *self)
 {
-  GtkListBoxRow *row = NULL;
+  AdwSidebarItem *item = NULL;
+  guint index = 0;
+  while ((item = adw_sidebar_get_item (ADW_SIDEBAR (self->list), index)) != NULL && g_strcmp0 (item_id (item), self->selected) != 0)
+    index++;
   self->updating_list = TRUE;
-  for (int i = 0; (row = gtk_list_box_get_row_at_index (GTK_LIST_BOX (self->list), i)) != NULL; i++)
-    if (g_strcmp0 (row_id (row), self->selected) == 0)
-      break;
-  gtk_list_box_select_row (GTK_LIST_BOX (self->list), row);
+  adw_sidebar_set_selected (ADW_SIDEBAR (self->list), item != NULL ? index : GTK_INVALID_LIST_POSITION);
   self->updating_list = FALSE;
 }
 
-static GtkWidget *
-model_row (JsonObject *model, const char *category)
+static const Section *
+section_of (JsonObject *model, const char *category)
 {
-  static const char *const kinds[][2] = { { "vae", "VAE" }, { "mmproj", "Vision projector" }, { "t5xxl", "Text encoder" }, { "controlnet", "ControlNet" }, { "lora", "LoRA" } };
-  GtkWidget *row = gtk_list_box_row_new ();
-  GtkWidget *box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6);
-  GtkWidget *texts = gtk_box_new (GTK_ORIENTATION_VERTICAL, 2);
-  GtkWidget *name = gtk_label_new (manager_model_label (model));
-  JsonArray *missing = manager_json_array (model, "missingFiles");
-  const char *detail = NULL;
-  g_autofree char *missing_text = NULL;
-  if (missing != NULL && json_array_get_length (missing) > 0)
-    {
-      g_autoptr (GString) names = g_string_new ("Missing: ");
-      for (guint i = 0; i < json_array_get_length (missing); i++)
-        g_string_append_printf (names, "%s%s", i > 0 ? ", " : "", manager_file_role_label (json_array_get_string_element (missing, i)));
-      missing_text = g_string_free (g_steal_pointer (&names), FALSE);
-      detail = missing_text;
-    }
-  else if (g_str_equal (category, "companion"))
-    for (guint i = 0; i < G_N_ELEMENTS (kinds); i++)
-      if (g_str_equal (kinds[i][0], manager_json_text (manager_json_object (model, "recommendedOptions"), "subtype")))
-        detail = kinds[i][1];
-  gtk_label_set_xalign (GTK_LABEL (name), 0);
-  gtk_label_set_ellipsize (GTK_LABEL (name), PANGO_ELLIPSIZE_MIDDLE);
-  gtk_box_append (GTK_BOX (texts), name);
-  gtk_widget_set_hexpand (texts, TRUE);
-  gtk_widget_set_valign (texts, GTK_ALIGN_CENTER);
-  if (detail != NULL)
-    {
-      GtkWidget *label = gtk_label_new (detail);
-      gtk_label_set_xalign (GTK_LABEL (label), 0);
-      gtk_label_set_ellipsize (GTK_LABEL (label), PANGO_ELLIPSIZE_END);
-      gtk_widget_add_css_class (label, "caption");
-      gtk_widget_add_css_class (label, missing_text != NULL ? "warning" : "dimmed");
-      gtk_box_append (GTK_BOX (texts), label);
-    }
-  gtk_box_append (GTK_BOX (box), texts);
-  if (missing_text != NULL)
-    {
-      GtkWidget *icon = gtk_image_new_from_icon_name ("dialog-warning-symbolic");
-      gtk_widget_add_css_class (icon, "warning");
-      gtk_box_append (GTK_BOX (box), icon);
-    }
-  gtk_widget_set_margin_top (box, 6);
-  gtk_widget_set_margin_bottom (box, 6);
-  gtk_list_box_row_set_child (GTK_LIST_BOX_ROW (row), box);
-  gtk_widget_set_tooltip_text (row, manager_json_text (model, "fileName"));
-  g_object_set_data_full (G_OBJECT (row), "id", g_strdup (manager_json_text (model, "id")), g_free);
-  g_object_set_data (G_OBJECT (row), "category", (gpointer) category);
-  return row;
+  const char *kind = manager_json_text (manager_json_object (model, "recommendedOptions"), "subtype");
+  guint i = 0;
+  while (i < G_N_ELEMENTS (sections) - 1 && !(g_str_equal (sections[i].category, category) && (sections[i].kind == NULL || g_str_equal (sections[i].kind, kind))))
+    i++;
+  return &sections[i];
 }
 
 static void
-set_header (GtkListBoxRow *row, GtkListBoxRow *before, gpointer data)
+show_in_item (AdwSidebarItem *item, JsonObject *model)
 {
-  const char *category = g_object_get_data (G_OBJECT (row), "category");
-  if (before != NULL && g_object_get_data (G_OBJECT (before), "category") == category)
+  JsonArray *missing = manager_json_array (model, "missingFiles");
+  g_autoptr (GString) detail = g_string_new (NULL);
+  for (guint i = 0; missing != NULL && i < json_array_get_length (missing); i++)
+    g_string_append_printf (detail, "%s%s", i > 0 ? ", " : "Missing: ", manager_file_role_label (json_array_get_string_element (missing, i)));
+  GtkWidget *warning = NULL;
+  if (detail->len > 0)
     {
-      gtk_list_box_row_set_header (row, NULL);
-      return;
+      warning = gtk_image_new_from_icon_name ("dialog-warning-symbolic");
+      gtk_widget_add_css_class (warning, "warning");
     }
-  GtkWidget *label = gtk_label_new (category);
-  for (guint i = 0; i < G_N_ELEMENTS (categories); i++)
-    if (g_str_equal (categories[i][0], category))
-      gtk_label_set_label (GTK_LABEL (label), categories[i][1]);
-  gtk_label_set_xalign (GTK_LABEL (label), 0);
-  gtk_widget_add_css_class (label, "heading");
-  gtk_widget_add_css_class (label, "dimmed");
-  gtk_widget_set_margin_top (label, before != NULL ? 18 : 6);
-  gtk_widget_set_margin_bottom (label, 6);
-  gtk_widget_set_margin_start (label, 12);
-  gtk_list_box_row_set_header (row, label);
+  adw_sidebar_item_set_title (item, manager_model_label (model));
+  adw_sidebar_item_set_subtitle (item, detail->len > 0 ? detail->str : NULL);
+  adw_sidebar_item_set_suffix (item, warning);
+  adw_sidebar_item_set_tooltip (item, manager_json_text (model, "fileName"));
 }
 
 static void
 fill_list (ManagerWindow *self)
 {
-  self->updating_list = TRUE;
-  gtk_list_box_remove_all (GTK_LIST_BOX (self->list));
-  for (guint i = 0; i < G_N_ELEMENTS (categories); i++)
+  AdwSidebar *list = ADW_SIDEBAR (self->list);
+  g_autoptr (GPtrArray) models = g_ptr_array_new ();
+  g_autoptr (GPtrArray) places = g_ptr_array_new ();
+  for (guint i = 0; i < G_N_ELEMENTS (sections); i++)
     {
-      JsonArray *models = manager_client_get_models (self->client, categories[i][0]);
-      for (guint j = 0; models != NULL && j < json_array_get_length (models); j++)
-        gtk_list_box_append (GTK_LIST_BOX (self->list), model_row (json_array_get_object_element (models, j), categories[i][0]));
+      JsonArray *all = manager_client_get_models (self->client, sections[i].category);
+      for (guint j = 0; all != NULL && j < json_array_get_length (all); j++)
+        if (section_of (json_array_get_object_element (all, j), sections[i].category) == &sections[i])
+          {
+            g_ptr_array_add (models, json_array_get_object_element (all, j));
+            g_ptr_array_add (places, (gpointer) &sections[i]);
+          }
+    }
+
+  /* The same models in the same places keep their items, and the list its position. */
+  gboolean same = adw_sidebar_get_item (list, models->len) == NULL;
+  for (guint i = 0; same && i < models->len; i++)
+    {
+      AdwSidebarItem *item = adw_sidebar_get_item (list, i);
+      same = item != NULL && g_str_equal (item_id (item), manager_json_text (models->pdata[i], "id")) && g_object_get_data (G_OBJECT (item), "section") == places->pdata[i];
+    }
+  self->updating_list = TRUE;
+  if (!same)
+    adw_sidebar_remove_all (list);
+  AdwSidebarSection *shown = NULL;
+  for (guint i = 0; i < models->len; i++)
+    {
+      const Section *place = places->pdata[i];
+      if (same)
+        {
+          show_in_item (adw_sidebar_get_item (list, i), models->pdata[i]);
+          continue;
+        }
+      if (i == 0 || places->pdata[i - 1] != place)
+        {
+          shown = adw_sidebar_section_new ();
+          adw_sidebar_section_set_title (shown, place->title);
+          adw_sidebar_append (list, shown);
+        }
+      AdwSidebarItem *item = adw_sidebar_item_new ("");
+      adw_sidebar_item_set_icon_name (item, place->icon);
+      g_object_set_data_full (G_OBJECT (item), "id", g_strdup (manager_json_text (models->pdata[i], "id")), g_free);
+      g_object_set_data (G_OBJECT (item), "section", (gpointer) place);
+      show_in_item (item, models->pdata[i]);
+      adw_sidebar_section_append (shown, item);
     }
   self->updating_list = FALSE;
   mark_selected (self);
@@ -542,18 +553,19 @@ request_step (ManagerWindow *self, Step step, const char *id)
 }
 
 static void
-row_selected (GtkListBox *list, GtkListBoxRow *row, ManagerWindow *self)
+item_selected (ManagerWindow *self)
 {
-  if (self->updating_list || row == NULL || g_strcmp0 (row_id (row), self->selected) == 0)
+  const char *chosen = item_id (adw_sidebar_get_selected_item (ADW_SIDEBAR (self->list)));
+  if (self->updating_list || chosen == NULL || g_strcmp0 (chosen, self->selected) == 0)
     return;
-  g_autofree char *id = g_strdup (row_id (row));
+  g_autofree char *id = g_strdup (chosen);
   if (is_dirty (self))
     mark_selected (self);
   request_step (self, STEP_SELECT, id);
 }
 
 static void
-row_activated (GtkListBox *list, GtkListBoxRow *row, ManagerWindow *self)
+item_activated (ManagerWindow *self)
 {
   adw_navigation_split_view_set_show_content (ADW_NAVIGATION_SPLIT_VIEW (self->split), TRUE);
 }
@@ -703,19 +715,14 @@ make_sidebar (ManagerWindow *self)
   self->sidebar_banner = connection_banner ();
   adw_toolbar_view_add_top_bar (ADW_TOOLBAR_VIEW (view), self->sidebar_banner);
 
-  self->list = gtk_list_box_new ();
-  gtk_widget_add_css_class (self->list, "navigation-sidebar");
-  gtk_list_box_set_header_func (GTK_LIST_BOX (self->list), set_header, NULL, NULL);
-  g_signal_connect_object (self->list, "row-selected", G_CALLBACK (row_selected), self, 0);
-  g_signal_connect_object (self->list, "row-activated", G_CALLBACK (row_activated), self, 0);
-  GtkWidget *scroll = gtk_scrolled_window_new ();
-  gtk_scrolled_window_set_policy (GTK_SCROLLED_WINDOW (scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
-  gtk_scrolled_window_set_child (GTK_SCROLLED_WINDOW (scroll), self->list);
+  self->list = adw_sidebar_new ();
+  g_signal_connect_object (self->list, "notify::selected", G_CALLBACK (item_selected), self, G_CONNECT_SWAPPED);
+  g_signal_connect_object (self->list, "activated", G_CALLBACK (item_activated), self, G_CONNECT_SWAPPED);
   self->sidebar_status = adw_status_page_new ();
   gtk_widget_add_css_class (self->sidebar_status, "compact");
   self->sidebar_stack = gtk_stack_new ();
   gtk_stack_add_named (GTK_STACK (self->sidebar_stack), self->sidebar_status, "status");
-  gtk_stack_add_named (GTK_STACK (self->sidebar_stack), scroll, "list");
+  gtk_stack_add_named (GTK_STACK (self->sidebar_stack), self->list, "list");
   adw_toolbar_view_set_content (ADW_TOOLBAR_VIEW (view), self->sidebar_stack);
   return manager_page_new ("Models", "models", view);
 }
@@ -781,6 +788,10 @@ manager_window_init (ManagerWindow *self)
   g_value_init (&collapsed, G_TYPE_BOOLEAN);
   g_value_set_boolean (&collapsed, TRUE);
   adw_breakpoint_add_setter (narrow, G_OBJECT (self->split), "collapsed", &collapsed);
+  g_auto (GValue) page = G_VALUE_INIT;
+  g_value_init (&page, ADW_TYPE_SIDEBAR_MODE);
+  g_value_set_enum (&page, ADW_SIDEBAR_MODE_PAGE);
+  adw_breakpoint_add_setter (narrow, G_OBJECT (self->list), "mode", &page);
   adw_application_window_add_breakpoint (ADW_APPLICATION_WINDOW (self), narrow);
 }
 

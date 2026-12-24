@@ -277,7 +277,7 @@ jobs and reports their progress and binary results.
 ## Build
 
 Building from source needs CMake 3.24+, Ninja, C and C++20 compilers, Boost 1.86+,
-nlohmann-json, libcurl, libpng and libjpeg, and for the manager GTK 4, libadwaita 1.6+,
+nlohmann-json, libcurl, libpng and libjpeg, and for the manager GTK 4, libadwaita 1.9+,
 libsoup 3, json-glib and libsecret. On Fedora:
 
 ```sh

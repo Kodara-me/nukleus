@@ -1,6 +1,6 @@
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(MANAGER REQUIRED IMPORTED_TARGET
-    gio-2.0>=2.80 json-glib-1.0>=1.8 libadwaita-1>=1.6 libsecret-1>=0.21 libsoup-3.0>=3.4)
+    gio-2.0>=2.80 json-glib-1.0>=1.8 libadwaita-1>=1.9 libsecret-1>=0.21 libsoup-3.0>=3.4)
 find_program(GLIB_COMPILE_RESOURCES glib-compile-resources REQUIRED)
 
 set(APPLICATION_ID me.kodara.NukleusManager)

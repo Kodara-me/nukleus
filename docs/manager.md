@@ -8,7 +8,7 @@ described in [Models](models.md); presets are in [Presets](presets.md).
 ## Nukleus Manager
 
 The application menu or `nukleus-manager` opens the window: the installed models by
-category on the left, the page of the selected model on the right. A narrow window,
+category on the left, companions by kind, and the page of the selected model on the right. A narrow window,
 down to 360 pixels wide, shows one at a time. The window follows the light or dark
 style of the desktop and remembers its size.
 

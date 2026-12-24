@@ -192,18 +192,24 @@ struct App
     {
         return g_action_get_enabled(g_action_map_lookup_action(G_ACTION_MAP(window), action));
     }
-    GtkWidget *row(const std::string &id) const
+    AdwSidebar *sidebar() const { return ADW_SIDEBAR(findWidget(window, [](GtkWidget *widget) { return ADW_IS_SIDEBAR(widget); })); }
+    AdwSidebarItem *item(const std::string &id) const
     {
-        return findWidget(window, [&](GtkWidget *widget) {
-            const auto *found = static_cast<const char *>(g_object_get_data(G_OBJECT(widget), "id"));
-            return GTK_IS_LIST_BOX_ROW(widget) && found && id == found;
-        });
+        AdwSidebarItem *found = nullptr;
+        for (guint i = 0; (found = adw_sidebar_get_item(sidebar(), i)); ++i)
+            if (id == static_cast<const char *>(g_object_get_data(G_OBJECT(found), "id"))) break;
+        return found;
+    }
+    std::string sectionOf(const std::string &id) const
+    {
+        auto *found = item(id);
+        return found ? adw_sidebar_section_get_title(adw_sidebar_item_get_section(found)) : "";
     }
     void select(const std::string &id) const
     {
-        auto *wanted = row(id);
+        auto *wanted = item(id);
         CHECK(wanted);
-        if (wanted) gtk_list_box_select_row(GTK_LIST_BOX(gtk_widget_get_parent(wanted)), GTK_LIST_BOX_ROW(wanted));
+        if (wanted) adw_sidebar_set_selected(sidebar(), adw_sidebar_item_get_index(wanted));
         iterateFor(20);
     }
     GtkWidget *field(const std::string &name) const
@@ -262,7 +268,10 @@ TEST(models_are_browsed_by_category_R12)
 {
     App app;
     app.start();
-    for (const auto *id : {"llm-chat:chat.gguf", "image-generation:flux.safetensors", "animation:wan.gguf", "companion:vae.safetensors"}) CHECK(app.row(id));
+    for (const auto *id : {"llm-chat:chat.gguf", "image-generation:flux.safetensors", "animation:wan.gguf", "companion:vae.safetensors"}) CHECK(app.item(id));
+    CHECK_EQUAL(app.sectionOf("image-generation:flux.safetensors"), "Image Generation");
+    CHECK_EQUAL(app.sectionOf("companion:t5.gguf"), "Text Encoders");
+    CHECK_EQUAL(std::string(adw_sidebar_item_get_subtitle(app.item("animation:wan.gguf"))).substr(0, 9), "Missing: ");
     CHECK(app.can("add") && app.can("presets"));
     app.picture("1-start");
     app.select("image-generation:flux.safetensors");
@@ -358,7 +367,7 @@ TEST(unsaved_changes_are_never_lost_silently_R13)
     app.answer("Cancel");
     CHECK_EQUAL(app.shownTitle(), "Chat");
     CHECK_EQUAL(typed(app.field("displayName")), "Changed");
-    CHECK(gtk_list_box_row_is_selected(GTK_LIST_BOX_ROW(app.row(chat))));
+    CHECK(adw_sidebar_get_selected_item(app.sidebar()) == app.item(chat));
     // Discard.
     app.select(sdxl);
     app.answer("Discard");
@@ -477,10 +486,10 @@ TEST(models_are_deleted_after_a_confirmation_R12)
     app.select("image-generation:flux.safetensors");
     app.act("win.delete");
     app.answer("Cancel");
-    CHECK(app.row("image-generation:flux.safetensors"));
+    CHECK(app.item("image-generation:flux.safetensors"));
     app.act("win.delete");
     app.answer("Delete");
-    CHECK(iterateUntil([&] { return !app.row("image-generation:flux.safetensors"); }));
+    CHECK(iterateUntil([&] { return !app.item("image-generation:flux.safetensors"); }));
     CHECK(!files::exists(app.daemon.models() / "flux.safetensors"));
     CHECK(app.shownTitle() != "Flux");
 }
@@ -563,11 +572,13 @@ TEST(everything_fits_in_360_pixels_R15)
     // Without a compositor, the borders are taken from the size.
     const auto narrow = [&] { return gtk_widget_get_width(app.window) <= 360; };
     CHECK(narrow());
+    CHECK(adw_sidebar_get_mode(app.sidebar()) == ADW_SIDEBAR_MODE_PAGE);
     app.picture("11-narrow-list");
     for (const auto *id : {"image-generation:sdxl.safetensors", "llm-chat:chat.gguf", "companion:vae.safetensors", "animation:wan.gguf"}) {
         app.select(id);
-        g_signal_emit_by_name(app.row(id), "activate");
+        g_signal_emit_by_name(app.sidebar(), "activated", adw_sidebar_item_get_index(app.item(id)));
         iterateFor(300);
+        CHECK(adw_navigation_split_view_get_show_content(split(app.window)));
         CHECK(narrow());
     }
     app.picture("12-narrow-model");
