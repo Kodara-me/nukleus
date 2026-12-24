@@ -288,7 +288,7 @@ SCENARIO(refused_installations_change_nothing, "sd-cli")
         install(scene, installation("x", "image-generation", url, more));
     scene.storage();
     // One installation at a time, which only its own client cancels.
-    scene.ask(installation("slow", "image-generation", web.url("slow.gguf")), "models.install.accepted");
+    scene.ask(installation("slow", "image-generation", web.url("slow.gguf")), "models.install.progress");
     scene.ask(installation("slow", "image-generation", url), "models.install.accepted");
     scene.ask(installation("next", "image-generation", url), "models.install.accepted");
     auto other = scene.other();

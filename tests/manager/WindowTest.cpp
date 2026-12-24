@@ -180,8 +180,12 @@ struct App
     }
     void chooseCategory(const std::string &category) const
     {
-        manager_choice_row_choose(MANAGER_CHOICE_ROW(field("category")), category.c_str());
-        iterateFor(20);
+        auto *shown = field("category");
+        g_object_ref(shown); // Its address is not given to the new row.
+        manager_choice_row_choose(MANAGER_CHOICE_ROW(shown), category.c_str());
+        // The dialog makes its fields again, the category included.
+        CHECK(iterateUntil([&] { auto *now = named(content(), "category"); return now && now != shown; }));
+        g_object_unref(shown);
     }
     void act(const char *action) const { gtk_widget_activate_action(window, action, nullptr); }
     bool can(const char *action) const

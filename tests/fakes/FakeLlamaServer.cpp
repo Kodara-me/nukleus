@@ -124,13 +124,17 @@ int main(int argc, char *argv[])
                    "    (env: LLAMA_ARG_CHAT_TEMPLATE)\n", stdout);
         return 0;
     }
-    append("llama-server.launches", arguments);
-    files::write(directory() / "llama-server.pid", std::to_string(processId()));
+    const auto record = [&arguments] {
+        append("llama-server.launches", arguments);
+        files::write(directory() / "llama-server.pid", std::to_string(processId()));
+    };
     if (marker("load-fail")) {
+        record();
         std::fprintf(stderr, "failed to allocate model buffer: out of memory\n");
         return 1;
     }
     if (marker("bind-fail")) {
+        record();
         files::remove(directory() / "bind-fail");
         std::fprintf(stderr, "couldn't bind HTTP server socket\n");
         return 1;
@@ -143,7 +147,15 @@ int main(int argc, char *argv[])
     }
     const auto started = std::chrono::steady_clock::now();
     asio::io_context context;
-    tcp::acceptor acceptor(context, {asio::ip::address_v4::loopback(), port});
+    tcp::acceptor acceptor(context);
+    try {
+        acceptor = tcp::acceptor(context, {asio::ip::address_v4::loopback(), port});
+    } catch (const boost::system::system_error &) {
+        // Another test took the port. The daemon tries again, and this launch is not one the test asked for.
+        std::fprintf(stderr, "couldn't bind HTTP server socket\n");
+        return 1;
+    }
+    record();
     std::puts("fake llama-server listening");
     std::fflush(stdout);
     // One thread per connection, so that a chat that hangs does not stop the health checks.

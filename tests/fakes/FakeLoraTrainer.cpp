@@ -18,6 +18,7 @@
 //   child=yes         start a child process that records its process ID in <trainer>/child-<name>.pid and
 //                     keeps running, standing in for the venv launcher's interpreter
 //   hold=yes          after the progress, wait until <trainer>/release-<name> exists
+//   hold=start        the same, before the progress
 //
 // What the run received is recorded in <trainer>/record-<name>.json when it starts: its arguments, working
 // directory, environment and the files in the working directory, as hexadecimal. <trainer>/started-<name>
@@ -230,6 +231,10 @@ int main(int argc, char **argv)
 
     std::puts("fake trainer: preparing");
     std::fflush(stdout);
+    const auto waitForRelease = [&] {
+        while (!fs::exists(trainer / ("release-" + name))) sleepMs(20);
+    };
+    if (value(control, "hold", "no") == "start") waitForRelease();
     const long total = std::atol(options["max_train_steps"].c_str());
     std::istringstream steps(value(control, "progress", "1,2"));
     for (std::string step; std::getline(steps, step, ',');) {
@@ -240,8 +245,7 @@ int main(int argc, char **argv)
         sleepMs(std::atol(value(control, "delayMs", "5").c_str()));
     }
     std::fprintf(stderr, "\n");
-    if (value(control, "hold", "no") == "yes")
-        while (!fs::exists(trainer / ("release-" + name))) sleepMs(20);
+    if (value(control, "hold", "no") == "yes") waitForRelease();
     const std::string error = value(control, "error", "");
     if (!error.empty()) std::fprintf(stderr, "%s\n", error.c_str());
     std::fflush(stderr);

@@ -275,17 +275,18 @@ ProcessCommand TestDaemon::command() const
 
 void TestDaemon::start(std::uint16_t port)
 {
-    m_port = port ? port : freePort();
-    m_process = std::make_unique<ChildProcess>(m_context);
-    m_process->start(command(), {}, {});
-    const bool listening = eventually([this] {
-        asio::io_context context;
-        tcp::socket probe(context);
-        error_code error;
-        probe.connect({asio::ip::address_v4::loopback(), m_port}, error);
-        return !error || m_process->waitForExit(0ms);
-    });
-    if (!listening || m_process->waitForExit(0ms)) throw std::runtime_error("the daemon did not start:\n" + log());
+    // Another test running at the same time may take the free port first: its daemon would answer in place of this one.
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        m_port = port ? port : freePort();
+        const auto before = log().size();
+        m_process = std::make_unique<ChildProcess>(m_context);
+        m_process->start(command(), {}, {});
+        const auto logged = [&](const char *words) { return log().find(words, before) != std::string::npos; };
+        eventually([&] { return logged("Nukleus listening on") || m_process->waitForExit(0ms); });
+        if (logged("Nukleus listening on")) return;
+        if (port || !logged("Could not listen on")) break;
+    }
+    throw std::runtime_error("the daemon did not start:\n" + log());
 }
 
 int TestDaemon::runToFailure()

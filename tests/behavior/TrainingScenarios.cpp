@@ -84,7 +84,7 @@ SCENARIO(training_failures, "trainer")
     }
     control(scene.daemon, "");
     // A file under the name of the LoRA, unknown to the catalogue, appears during the job.
-    control(scene.daemon, "hold=yes\n");
+    control(scene.daemon, "hold=start\n");
     scene.submit("lora.train", "taken", training("taken", {{"seed", 1}, {"maxTrainSteps", 2}}), "running", {Png, Jpeg});
     eventually([&] { return files::exists(scene.daemon.trainer() / "started-taken"); });
     scene.daemon.addModel("companion/Taken.gguf", "installed meanwhile");
